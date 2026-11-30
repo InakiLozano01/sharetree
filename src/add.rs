@@ -7,6 +7,8 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::backend::{self, Decision, Hint};
 use crate::config::{Config, Volume};
+#[cfg(unix)]
+use crate::include;
 use crate::util::Trace;
 use crate::{git, util, volume};
 
@@ -675,9 +677,92 @@ impl Placement {
     }
 }
 
+#[cfg(unix)]
+fn include_donor(a: &AddArgs, cwd: &Path, dest: &Path) -> Option<PathBuf> {
+    if a.internal || a.no_cow || a.no_checkout || a.orphan || git::context_override().is_some() {
+        return None;
+    }
+    let from = a
+        .from
+        .as_ref()
+        .map_or_else(|| cwd.to_path_buf(), |f| cwd.join(f));
+    let top = git::toplevel(&from).ok()?;
+    (util::canon(&top) != util::canon(dest) && top.join(include::LIST_FILE).is_file())
+        .then_some(top)
+}
+
+#[cfg(unix)]
+fn place_includes(a: &AddArgs, donor: &Path, dest: &Path, trace: &Trace) {
+    let t = Instant::now();
+    let mut report = include::Report::default();
+    let result = include::apply(donor, dest, a.min_size, &mut report);
+    trace.phase("include", t);
+    if !a.quiet {
+        report.announce(donor);
+    }
+    if let Err(e) = result {
+        eprintln!("sharetree: warning: the include list was not fully placed: {e:#}");
+    }
+}
+
+#[cfg(unix)]
+fn add_with_include(a: &AddArgs, cwd: &Path, dest: &Path, donor: &Path) -> Result<CheckoutOutcome> {
+    let trace = Trace::new(a.verbose);
+    let mut args: Vec<OsString> = vec!["worktree".into(), "add".into(), "--no-checkout".into()];
+    args.extend(a.forward.iter().cloned());
+    if a.separator {
+        args.push("--".into());
+    }
+    args.extend(a.path.clone());
+    args.extend(a.commitish.clone());
+    let status = git::run_inherit(cwd, &args)?;
+    if !status.success() {
+        return Ok(CheckoutOutcome::Unpopulated(status.code().unwrap_or(1)));
+    }
+    let prepared = (|| -> Result<_> {
+        let mut reset = git::cmd(dest);
+        reset.args(["reset", "--hard", "--no-recurse-submodules"]);
+        if a.quiet {
+            reset.arg("--quiet");
+        }
+        let status = reset
+            .stdin(std::process::Stdio::null())
+            .status()
+            .context("failed to run git reset")?;
+        let target = if status.success() {
+            git::rev_parse_commit(dest, OsStr::new("HEAD"))?
+        } else {
+            String::new()
+        };
+        Ok((status, target))
+    })();
+    let target = match prepared {
+        Ok((status, target)) if status.success() => target,
+        Ok((status, _)) => {
+            engine::rollback_registration(cwd, dest);
+            return Ok(CheckoutOutcome::Unpopulated(status.code().unwrap_or(1)));
+        }
+        Err(e) => {
+            engine::rollback_registration(cwd, dest);
+            return Err(e);
+        }
+    };
+    place_includes(a, donor, dest, &trace);
+    Ok(CheckoutOutcome::Populated(engine::post_checkout(
+        dest, &target,
+    )?))
+}
+
 fn delegate(a: &AddArgs, cwd: &Path, why: &str) -> Result<CheckoutOutcome> {
     if !a.quiet {
         eprintln!("sharetree: {why}; running plain `git worktree add`");
+    }
+    #[cfg(unix)]
+    if let Some(path) = &a.path {
+        let dest = cwd.join(path);
+        if let Some(donor) = include_donor(a, cwd, &dest) {
+            return add_with_include(a, cwd, &dest, &donor);
+        }
     }
     let mut args: Vec<OsString> = Vec::new();
     if a.internal {
@@ -1019,44 +1104,22 @@ mod engine {
             }
         };
 
-        let zero = "0".repeat(target.len());
-        let hook_code = if a.internal {
-            0
-        } else {
-            let h = git::run_inherit(
-                dest,
-                &[
-                    "hook",
-                    "run",
-                    "--ignore-missing",
-                    "post-checkout",
-                    "--",
-                    &zero,
-                    &target,
-                    "1",
-                ],
-            )?;
-            if h.success() {
-                0
-            } else {
-                h.code().unwrap_or(1)
-            }
-        };
-
         if !a.quiet {
             summary(dest, &report);
         }
-        trace.total();
 
+        #[cfg(unix)]
+        if let Some(donor) = super::include_donor(a, cwd, dest) {
+            super::place_includes(a, &donor, dest, trace);
+        }
+
+        let mut warm_failure = None;
         if a.warm {
             match &report.donor {
                 Some(donor) if report.verified > 0 || report.planned == 0 => {
                     #[cfg(unix)]
                     if let Err(err) = crate::warm::run(donor, dest, &wts, a.quiet, trace) {
-                        if hook_code == 0 {
-                            return Err(err);
-                        }
-                        eprintln!("sharetree: warning: --warm failed: {err:#}");
+                        warm_failure = Some(err);
                     }
                     #[cfg(not(unix))]
                     {
@@ -1067,11 +1130,46 @@ mod engine {
                 _ => eprintln!("sharetree: --warm skipped: no donor worktree we could reflink from (caches are never byte-copied)"),
             }
         }
+
+        let hook_code = if a.internal {
+            0
+        } else {
+            post_checkout(dest, &target)?
+        };
+        trace.total();
+        if let Some(err) = warm_failure {
+            if hook_code == 0 {
+                return Err(err);
+            }
+            eprintln!("sharetree: warning: --warm failed: {err:#}");
+        }
         let _ = lifecycle.advance(Lifecycle::Completed)?;
         Ok(CheckoutOutcome::Populated(hook_code))
     }
 
-    fn rollback_registration(cwd: &Path, dest: &Path) {
+    pub(super) fn post_checkout(dest: &Path, target: &str) -> Result<i32> {
+        let zero = "0".repeat(target.len());
+        let h = git::run_inherit(
+            dest,
+            &[
+                "hook",
+                "run",
+                "--ignore-missing",
+                "post-checkout",
+                "--",
+                &zero,
+                target,
+                "1",
+            ],
+        )?;
+        Ok(if h.success() {
+            0
+        } else {
+            h.code().unwrap_or(1)
+        })
+    }
+
+    pub(super) fn rollback_registration(cwd: &Path, dest: &Path) {
         let _lock = register_lock(cwd)
             .inspect_err(|e| {
                 eprintln!(

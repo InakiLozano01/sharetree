@@ -84,6 +84,19 @@ fn short_options(arg: &OsStr) -> Option<(bool, bool)> {
     Some((quiet, false))
 }
 
+pub(crate) fn from_option(args: &[OsString], i: usize) -> Result<Option<(PathBuf, usize)>> {
+    match args[i].to_str() {
+        Some("--from") => {
+            let path = args
+                .get(i + 1)
+                .ok_or_else(|| anyhow!("--from requires a path"))?;
+            Ok(Some((PathBuf::from(path), 2)))
+        }
+        Some(s) if s.starts_with("--from=") => Ok(Some((PathBuf::from(&s[7..]), 1))),
+        _ => Ok(None),
+    }
+}
+
 pub fn parse(args: &[OsString]) -> Result<AddArgs> {
     let mut a = AddArgs {
         min_size: DEFAULT_MIN_SIZE,
@@ -102,6 +115,11 @@ pub fn parse(args: &[OsString]) -> Result<AddArgs> {
             a.forward.extend_from_slice(options);
             a.git_args.extend_from_slice(options);
             i = end;
+            continue;
+        }
+        if let Some((from, used)) = from_option(args, i)? {
+            a.from = Some(from);
+            i += used;
             continue;
         }
         match arg.to_str() {
@@ -131,14 +149,6 @@ pub fn parse(args: &[OsString]) -> Result<AddArgs> {
                 );
             }
             Some(s) if s.starts_with("--sparse=") => a.sparse.push(OsString::from(&s[9..])),
-            Some("--from") => {
-                i += 1;
-                let p = args
-                    .get(i)
-                    .ok_or_else(|| anyhow!("--from requires a path"))?;
-                a.from = Some(PathBuf::from(p));
-            }
-            Some(s) if s.starts_with("--from=") => a.from = Some(PathBuf::from(&s[7..])),
             Some("--min-size") => {
                 i += 1;
                 a.min_size = parse_size(args.get(i))?;
@@ -708,7 +718,7 @@ fn include_donor(a: &AddArgs, cwd: &Path, dest: &Path) -> Option<PathBuf> {
 fn place_includes(a: &AddArgs, donor: &Path, dest: &Path, trace: &Trace) {
     let t = Instant::now();
     let mut report = include::Report::default();
-    let result = include::apply(donor, dest, a.min_size, &mut report);
+    let result = include::apply(donor, dest, &mut report);
     trace.phase("include", t);
     if !a.quiet {
         report.announce(donor);
@@ -727,97 +737,25 @@ fn set_sparse(dest: &Path, dirs: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-/// Plain git has no sparse option on `worktree add`: register, set the cone, then populate.
-fn delegate_staged(a: &AddArgs, cwd: &Path, donor: Option<&Path>) -> Result<CheckoutOutcome> {
-    #[cfg(not(unix))]
-    let _ = donor;
-    let dest = cwd.join(a.path.as_ref().expect("checked by caller"));
+fn add_args(a: &AddArgs, tail: &[OsString]) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     if a.internal {
         args.extend(["-c".into(), "core.hooksPath=/dev/null".into()]);
     }
-    args.extend(["worktree".into(), "add".into(), "--no-checkout".into()]);
-    args.extend(a.forward.iter().cloned());
+    args.extend(["worktree".into(), "add".into()]);
+    args.extend(tail.iter().cloned());
+    args
+}
+
+fn registration_args(a: &AddArgs, dest: &OsStr) -> Vec<OsString> {
+    let mut tail: Vec<OsString> = vec!["--no-checkout".into()];
+    tail.extend(a.forward.iter().cloned());
     if a.separator {
-        args.push("--".into());
+        tail.push("--".into());
     }
-    args.push(dest.as_os_str().to_owned());
-    args.extend(a.commitish.iter().cloned());
-    interrupt::begin();
-    let status = git::run_inherit(cwd, &args)?;
-    if !status.success() {
-        interrupt::check()?;
-        return Ok(CheckoutOutcome::Delegated(status));
-    }
-    let created = created_branch(&a.forward).and_then(|name| {
-        let sha = git::rev_parse_commit(cwd, &branch_ref(&name)).ok()?;
-        Some((name, sha))
-    });
-    let populated = (|| -> Result<ExitStatus> {
-        interrupt::pause("registered");
-        interrupt::check()?;
-        if !a.sparse.is_empty() {
-            set_sparse(&dest, &a.sparse)?;
-        }
-        interrupt::pause("checkout");
-        interrupt::check()?;
-        let mut reset = git::cmd(&dest);
-        reset.args(["reset", "--hard", "--no-recurse-submodules"]);
-        if a.quiet {
-            reset.arg("--quiet");
-        }
-        let status = interrupt::status(reset.stdin(std::process::Stdio::null()))
-            .context("failed to run git reset")?;
-        interrupt::check()?;
-        Ok(status)
-    })();
-    match populated {
-        // a failing post-checkout hook keeps the worktree, as in plain git
-        Ok(status) if status.success() => {
-            interrupt::commit();
-            if a.internal {
-                return Ok(CheckoutOutcome::Delegated(status));
-            }
-            let head = git::rev_parse_commit(&dest, OsStr::new("HEAD"))?;
-            #[cfg(unix)]
-            if let Some(donor) = donor {
-                place_includes(a, donor, &dest, &Trace::new(a.verbose));
-            }
-            let hook = git::run_inherit(
-                &dest,
-                &[
-                    "hook",
-                    "run",
-                    "--ignore-missing",
-                    "post-checkout",
-                    "--",
-                    &"0".repeat(head.len()),
-                    &head,
-                    "1",
-                ],
-            )?;
-            Ok(CheckoutOutcome::Delegated(hook))
-        }
-        result => {
-            let removed = git::output(
-                cwd,
-                &[
-                    OsStr::new("worktree"),
-                    OsStr::new("remove"),
-                    OsStr::new("--force"),
-                    OsStr::new("--force"),
-                    OsStr::new("--"),
-                    dest.as_os_str(),
-                ],
-            );
-            if let Err(e) = removed {
-                eprintln!("sharetree: warning: could not remove the unfinished worktree: {e:#}");
-            } else if let Some((name, sha)) = &created {
-                delete_created_branch(cwd, name, sha);
-            }
-            result.map(CheckoutOutcome::Delegated)
-        }
-    }
+    tail.push(dest.to_owned());
+    tail.extend(a.commitish.iter().cloned());
+    add_args(a, &tail)
 }
 
 fn branch_ref(name: &str) -> OsString {
@@ -851,19 +789,142 @@ fn created_branch(forward: &[OsString]) -> Option<String> {
     None
 }
 
-fn delete_created_branch(cwd: &Path, name: &str, sha: &str) {
-    let r = branch_ref(name);
-    if git::rev_parse_commit(cwd, &r).is_ok_and(|now| now == sha) {
-        if let Err(e) = git::output(
-            cwd,
-            &[
-                OsStr::new("update-ref"),
-                OsStr::new("-d"),
-                &r,
-                OsStr::new(sha),
-            ],
-        ) {
-            eprintln!("sharetree: warning: could not delete the branch {name}: {e:#}");
+struct CreatedBranch {
+    name: String,
+    sha: String,
+}
+
+impl CreatedBranch {
+    fn planned(cwd: &Path, a: &AddArgs) -> Option<Self> {
+        let name = created_branch(&a.forward)?;
+        if git::rev_parse_commit(cwd, &branch_ref(&name)).is_ok() {
+            return None;
+        }
+        let start = a.commitish.as_deref().unwrap_or(OsStr::new("HEAD"));
+        let sha = git::rev_parse_commit(cwd, start).ok()?;
+        Some(Self { name, sha })
+    }
+
+    fn delete(&self, cwd: &Path) {
+        let Self { name, sha } = self;
+        let r = branch_ref(name);
+        if git::rev_parse_commit(cwd, &r).is_ok_and(|now| now == *sha) {
+            if let Err(e) = git::output(
+                cwd,
+                &[
+                    OsStr::new("update-ref"),
+                    OsStr::new("-d"),
+                    &r,
+                    OsStr::new(sha),
+                ],
+            ) {
+                eprintln!("sharetree: warning: could not delete the branch {name}: {e:#}");
+            }
+        }
+    }
+}
+
+fn registration_interrupted(cwd: &Path, created: Option<&CreatedBranch>) -> Result<()> {
+    if let Err(interrupted) = interrupt::check() {
+        if let Some(branch) = created {
+            branch.delete(cwd);
+        }
+        return Err(interrupted.into());
+    }
+    Ok(())
+}
+
+fn post_checkout(dest: &Path, target: &str) -> Result<i32> {
+    let zero = "0".repeat(target.len());
+    let mut hook = git::cmd(dest);
+    hook.env("SHARETREE_IN_ADD", "1");
+    hook.args(["hook", "run", "--ignore-missing", "post-checkout"]);
+    hook.args(["--", zero.as_str(), target, "1"]);
+    let status = interrupt::status(&mut hook).context("failed to run git")?;
+    Ok(status.code().unwrap_or(1))
+}
+
+fn register_lock(cwd: &Path) -> Result<std::fs::File> {
+    let path = git::common_dir(cwd)?.join("sharetree-register.lock");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    f.lock()
+        .with_context(|| format!("locking {}", path.display()))?;
+    Ok(f)
+}
+
+fn rollback_registration(cwd: &Path, dest: &Path, created: Option<&CreatedBranch>) {
+    let _lock = register_lock(cwd)
+        .inspect_err(|e| {
+            eprintln!("sharetree: warning: cannot lock worktree registration for cleanup: {e:#}");
+        })
+        .ok();
+    let removed = git::output(
+        cwd,
+        &[
+            OsStr::new("worktree"),
+            OsStr::new("remove"),
+            OsStr::new("--force"),
+            OsStr::new("--force"),
+            OsStr::new("--"),
+            dest.as_os_str(),
+        ],
+    );
+    if let Err(e) = removed {
+        eprintln!("sharetree: warning: could not remove the unfinished worktree: {e:#}");
+        return;
+    }
+    if let Some(branch) = created {
+        branch.delete(cwd);
+    }
+}
+
+fn delegate_staged(a: &AddArgs, cwd: &Path, donor: Option<&Path>) -> Result<CheckoutOutcome> {
+    #[cfg(not(unix))]
+    let _ = donor;
+    let dest = cwd.join(a.path.as_ref().expect("checked by caller"));
+    let created = CreatedBranch::planned(cwd, a);
+    interrupt::begin();
+    let status = git::run_inherit(cwd, &registration_args(a, dest.as_os_str()))?;
+    if !status.success() {
+        registration_interrupted(cwd, created.as_ref())?;
+        return Ok(CheckoutOutcome::Delegated(status));
+    }
+    let populated = (|| -> Result<ExitStatus> {
+        interrupt::pause("registered");
+        interrupt::check()?;
+        if !a.sparse.is_empty() {
+            set_sparse(&dest, &a.sparse)?;
+        }
+        interrupt::pause("checkout");
+        interrupt::check()?;
+        let mut reset = git::cmd(&dest);
+        reset.args(["reset", "--hard", "--no-recurse-submodules"]);
+        if a.quiet {
+            reset.arg("--quiet");
+        }
+        let status = interrupt::status(reset.stdin(std::process::Stdio::null()))
+            .context("failed to run git reset")?;
+        interrupt::check()?;
+        Ok(status)
+    })();
+    match populated {
+        Ok(status) if status.success() => {
+            interrupt::commit();
+            let head = git::rev_parse_commit(&dest, OsStr::new("HEAD"))?;
+            #[cfg(unix)]
+            if let Some(donor) = donor {
+                place_includes(a, donor, &dest, &Trace::new(a.verbose));
+            }
+            Ok(CheckoutOutcome::Populated(post_checkout(&dest, &head)?))
+        }
+        result => {
+            rollback_registration(cwd, &dest, created.as_ref());
+            result.map(CheckoutOutcome::Delegated)
         }
     }
 }
@@ -879,16 +940,16 @@ fn delegate(a: &AddArgs, cwd: &Path, why: &str) -> Result<CheckoutOutcome> {
         .and_then(|path| include_donor(a, cwd, &cwd.join(path)));
     #[cfg(not(unix))]
     let donor: Option<PathBuf> = None;
-    if !a.sparse.is_empty() || donor.is_some() {
+    if !a.sparse.is_empty() {
         return delegate_staged(a, cwd, donor.as_deref());
     }
-    let mut args: Vec<OsString> = Vec::new();
-    if a.internal {
-        args.extend(["-c".into(), "core.hooksPath=/dev/null".into()]);
+    let status = git::run_inherit(cwd, &add_args(a, &a.git_args))?;
+    #[cfg(unix)]
+    if let Some(donor) = donor.filter(|_| status.success()) {
+        let dest = cwd.join(a.path.as_ref().expect("checked by caller"));
+        place_includes(a, &donor, &dest, &Trace::new(a.verbose));
     }
-    args.extend(["worktree".into(), "add".into()]);
-    args.extend(a.git_args.iter().cloned());
-    git::run_inherit(cwd, &args).map(CheckoutOutcome::Delegated)
+    Ok(CheckoutOutcome::Delegated(status))
 }
 
 #[cfg(any(unix, windows))]
@@ -904,10 +965,7 @@ mod engine {
 
     use anyhow::{bail, Context, Result};
 
-    use super::{
-        branch_ref, created_branch, delegate, delete_created_branch, AddArgs, CheckoutOutcome,
-        CloneProbe, DEFAULT_MIN_SIZE,
-    };
+    use super::{delegate, AddArgs, CheckoutOutcome, CloneProbe, DEFAULT_MIN_SIZE};
     use crate::attrs;
     #[cfg(target_os = "macos")]
     use crate::dirclone;
@@ -1154,17 +1212,8 @@ mod engine {
             .clone()
             .unwrap_or_else(|| OsString::from("HEAD"));
         let guess = git::rev_parse_commit(cwd, &guess_rev).ok();
-        let mut add_args: Vec<OsString> =
-            vec!["worktree".into(), "add".into(), "--no-checkout".into()];
-        add_args.extend(a.forward.iter().cloned());
-        if a.separator {
-            add_args.push("--".into());
-        }
-        add_args.push(dest_arg.clone());
-        if let Some(c) = &a.commitish {
-            add_args.push(c.clone());
-        }
-        let lock = match register_lock(cwd) {
+        let add_args = super::registration_args(a, dest_arg);
+        let lock = match super::register_lock(cwd) {
             Ok(lock) => lock,
             Err(e)
                 if e.downcast_ref::<std::io::Error>()
@@ -1178,6 +1227,7 @@ mod engine {
             }
             Err(e) => return Err(e.context("cannot lock worktree registration")),
         };
+        let created = super::CreatedBranch::planned(cwd, a);
         interrupt::begin();
         let t = Instant::now();
         let (status, early) = std::thread::scope(|s| {
@@ -1190,14 +1240,10 @@ mod engine {
         });
         let status = status?;
         if !status.success() {
-            interrupt::check()?;
+            super::registration_interrupted(cwd, created.as_ref())?;
             return Ok(CheckoutOutcome::Unpopulated(status.code().unwrap_or(1)));
         }
         let mut lifecycle = Lifecycle::Planned.advance(Lifecycle::Registered)?;
-        let created = created_branch(&a.forward).and_then(|name| {
-            let sha = git::rev_parse_commit(cwd, &branch_ref(&name)).ok()?;
-            Some((name, sha))
-        });
         trace.phase("register+scan target", t);
 
         let prepared = (|| -> Result<_> {
@@ -1233,19 +1279,15 @@ mod engine {
             }
             Ok((status, _, _)) => {
                 let _ = lifecycle.advance(Lifecycle::RolledBack);
-                rollback_registration(cwd, dest, created.as_ref());
+                super::rollback_registration(cwd, dest, created.as_ref());
                 return Ok(CheckoutOutcome::Unpopulated(status.code().unwrap_or(1)));
             }
             Err(e) => {
                 let _ = lifecycle.advance(Lifecycle::RolledBack);
-                rollback_registration(cwd, dest, created.as_ref());
+                super::rollback_registration(cwd, dest, created.as_ref());
                 return Err(e);
             }
         };
-
-        if !a.quiet {
-            summary(dest, &report);
-        }
 
         #[cfg(unix)]
         if let Some(donor) = super::include_donor(a, cwd, dest) {
@@ -1275,80 +1317,25 @@ mod engine {
         let hook_code = if a.internal {
             0
         } else {
-            post_checkout(dest, &target)?
+            super::post_checkout(dest, &target)?
         };
-        trace.total();
-        if let Some(err) = warm_failure {
-            if hook_code == 0 {
-                return Err(err);
+        let warm_error = match warm_failure {
+            Some(err) if hook_code == 0 => Some(err),
+            Some(err) => {
+                eprintln!("sharetree: warning: --warm failed: {err:#}");
+                None
             }
-            eprintln!("sharetree: warning: --warm failed: {err:#}");
+            None => None,
+        };
+        if !a.quiet {
+            summary(dest, &report);
+        }
+        trace.total();
+        if let Some(err) = warm_error {
+            return Err(err);
         }
         let _ = lifecycle.advance(Lifecycle::Completed)?;
         Ok(CheckoutOutcome::Populated(hook_code))
-    }
-
-    fn post_checkout(dest: &Path, target: &str) -> Result<i32> {
-        let zero = "0".repeat(target.len());
-        let h = git::run_inherit(
-            dest,
-            &[
-                "hook",
-                "run",
-                "--ignore-missing",
-                "post-checkout",
-                "--",
-                &zero,
-                target,
-                "1",
-            ],
-        )?;
-        Ok(if h.success() {
-            0
-        } else {
-            h.code().unwrap_or(1)
-        })
-    }
-
-    fn rollback_registration(cwd: &Path, dest: &Path, created: Option<&(String, String)>) {
-        let _lock = register_lock(cwd)
-            .inspect_err(|e| {
-                eprintln!(
-                    "sharetree: warning: cannot lock worktree registration for cleanup: {e:#}"
-                );
-            })
-            .ok();
-        let removed = git::output(
-            cwd,
-            &[
-                OsStr::new("worktree"),
-                OsStr::new("remove"),
-                OsStr::new("--force"),
-                OsStr::new("--force"),
-                OsStr::new("--"),
-                dest.as_os_str(),
-            ],
-        );
-        if let Err(e) = removed {
-            eprintln!("sharetree: warning: could not remove the unfinished worktree: {e:#}");
-            return;
-        }
-        if let Some((name, sha)) = created {
-            delete_created_branch(cwd, name, sha);
-        }
-    }
-
-    fn register_lock(cwd: &Path) -> Result<fs::File> {
-        let path = git::common_dir(cwd)?.join("sharetree-register.lock");
-        let f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
-        f.lock()
-            .with_context(|| format!("locking {}", path.display()))?;
-        Ok(f)
     }
 
     fn summary(dest: &Path, r: &SeedReport) {
@@ -1712,6 +1699,29 @@ mod engine {
         !numbered_device
     }
 
+    #[cfg(target_os = "macos")]
+    fn ride_along<'a>(dest: &Path, scanned: &'a ScannedTarget, a: &AddArgs) -> Vec<Planned<'a>> {
+        let entries = &scanned.tree.entries;
+        let mut small: Vec<&[u8]> = entries
+            .iter()
+            .filter(|(p, e)| e.is_regular() && e.size < a.min_size && reusable_tree_path(p))
+            .map(|(p, _)| p.as_slice())
+            .collect();
+        small.sort_unstable();
+        let Ok(reusable) = attrs::reusable_paths(dest, &scanned.sha, &small) else {
+            return Vec::new();
+        };
+        small
+            .into_iter()
+            .filter(|p| reusable.contains(*p))
+            .map(|dst| Planned {
+                dst,
+                src: dst.to_vec(),
+                entry: &entries[dst],
+            })
+            .collect()
+    }
+
     fn seed(
         dest: &Path,
         scanned: &ScannedTarget,
@@ -1739,20 +1749,33 @@ mod engine {
         }
 
         #[cfg(target_os = "macos")]
-        let covered: HashSet<usize> = {
+        let (plan, covered): (Vec<Planned<'_>>, HashSet<usize>) = {
             let t = Instant::now();
+            let ride = ride_along(dest, scanned, a);
             let same: HashSet<&[u8]> = plan
+                .iter()
+                .chain(&ride)
+                .filter(|p| p.src == p.dst)
+                .map(|p| p.dst)
+                .collect();
+            let anchors: HashSet<&[u8]> = plan
                 .iter()
                 .filter(|p| p.src == p.dst)
                 .map(|p| p.dst)
                 .collect();
-            let cloned = dirclone::clone_dirs(donor.path, dest, &same, trace);
+            let cloned = dirclone::clone_dirs(donor.path, dest, &same, &anchors, trace);
             trace.phase("clone dirs", t);
-            plan.iter()
+            let within = |p: &Planned<'_>| dirclone::within(&cloned, p.dst);
+            let mut plan = plan;
+            plan.extend(ride.into_iter().filter(within));
+            report.planned = plan.len();
+            let covered = plan
+                .iter()
                 .enumerate()
-                .filter(|(_, p)| p.src == p.dst && dirclone::within(&cloned, p.dst))
+                .filter(|(_, p)| p.src == p.dst && within(p))
                 .map(|(i, _)| i)
-                .collect()
+                .collect();
+            (plan, covered)
         };
 
         let t = Instant::now();

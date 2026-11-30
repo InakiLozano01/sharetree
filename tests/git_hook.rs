@@ -212,6 +212,65 @@ fn install_honors_core_hookspath() {
     assert!(wt.join(".env").exists());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn the_background_reshare_logs_its_output_in_the_worktrees_git_dir() {
+    let sb = Sandbox::home();
+    let main = repo(&sb);
+    install(&sb, &main);
+    let wt = plain_add(&sb, &main, "hooked");
+    let git_dir = sb.git(&wt, &["rev-parse", "--absolute-git-dir"]);
+    let log = PathBuf::from(git_dir.trim()).join("sharetree-reshare.log");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        if text.contains("sharetree: shared ") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "reshare wrote no log");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn the_hook_does_nothing_for_a_run_that_sharetree_add_started() {
+    let sb = Sandbox::home();
+    let main = repo(&sb);
+    let wt = plain_add(&sb, &main, "wt");
+    install(&sb, &main);
+    let run = |started_by_add: bool| {
+        let mut cmd = std::process::Command::new(hook_path(&sb, &main));
+        sb.env(&mut cmd);
+        cmd.current_dir(&wt)
+            .args(["0000000000000000000000000000000000000000", "HEAD", "1"]);
+        if started_by_add {
+            cmd.env("SHARETREE_IN_ADD", "1");
+        }
+        cmd.output().unwrap()
+    };
+
+    let out = run(true);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert!(!wt.join(".env").exists());
+
+    assert!(run(false).status.success());
+    assert!(wt.join(".env").exists());
+}
+
+#[test]
+fn sharetree_add_does_not_trigger_the_installed_hook_a_second_time() {
+    let Some(sb) = Sandbox::reflink() else { return };
+    let main = repo(&sb);
+    install(&sb, &main);
+    let dest = sb.p("cow");
+    let err = sb.sharetree_ok(&main, &["add", "--detach", &dest.to_string_lossy()]);
+    let placed = fs::read(dest.join(".env")).unwrap();
+    assert_eq!(placed, b"SECRET=1\n", "{err}");
+    assert!(!err.contains("destination already exists"), "{err}");
+    assert!(!err.contains("sharetree: shared "), "{err}");
+}
+
 #[test]
 fn a_worktree_made_by_plain_git_is_reshared() {
     let Some(sb) = Sandbox::reflink() else { return };

@@ -13,4 +13,8 @@ if [ "$(git rev-parse --absolute-git-dir)" = "$(git rev-parse --path-format=abso
 fi
 
 sharetree include .
-sharetree reshare
+if [ "$(uname -s)" = Darwin ]; then
+    sharetree reshare
+else
+    ( trap '' HUP; exec sharetree reshare ) </dev/null >"$(git rev-parse --absolute-git-dir)/sharetree-reshare.log" 2>&1 &
+fi

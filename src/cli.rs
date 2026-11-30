@@ -15,7 +15,7 @@ usage:
   sharetree ls [--no-size]
   sharetree du [--all] [--raw] [<path>...]
   sharetree reshare [<worktree> | --all] [--from <worktree>] [--dry-run] [--min-size <bytes>] [-v]
-  sharetree include [--from <worktree>] [--min-size <bytes>] <worktree>
+  sharetree include [--from <worktree>] <worktree>
   sharetree doctor [<path>]
   sharetree mount [--unmount] (--all | <worktree>...)
   sharetree setup volume|devdrive|status|mount|teardown|auto|git-hook ...   (`sharetree setup help`)
@@ -62,8 +62,10 @@ setup    One-time copy-on-write volume for filesystems without reflinks:
          desktop), `setup devdrive` (Windows: ReFS Dev Drive VHDX, admin once).
          `setup git-hook` (Unix) installs a per-repository post-checkout hook that
          runs `include` and `reshare` for worktrees made by plain `git worktree add`
-         (in the background on Linux, in the foreground on macOS); `--uninstall`
-         restores the hook that was there.
+         (reshare in the background on Linux, logging to sharetree-reshare.log in
+         the worktree's git dir; in the foreground on macOS); `--uninstall`
+         restores the hook that was there. `sharetree add` runs its own include
+         and reshare, so the hook does nothing when `add` invoked it.
 
 Environment: SHARETREE_TRACE=1 prints per-phase timings (same as -v);
 SHARETREE_NO_ADVICE=1 silences the dependency hint after `add`;

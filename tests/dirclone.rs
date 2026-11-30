@@ -75,6 +75,21 @@ fn clean_directories_are_cloned_whole() {
 }
 
 #[test]
+fn small_tracked_files_ride_along_in_a_directory_clone() {
+    let Some(sb) = apfs() else { return };
+    let main = sb.repo("main", &[]);
+    write(&main.join("src/mod3/tiny.txt"), b"tiny\n");
+    write(&main.join("notes/todo.txt"), b"x\n");
+    sb.commit_all(&main, "small files");
+
+    let err = traced_add(&sb, &main, &sb.p("cow"));
+    stock_add(&sb, &main, &sb.p("stock"));
+    assert_equivalent(&sb, &sb.p("stock"), &sb.p("cow"));
+    assert_eq!(reflinked(&err), 16, "{err}");
+    assert_eq!(dir_clones(&err), ["bin", "src"], "{err}");
+}
+
+#[test]
 fn extra_entries_never_leak_into_the_worktree() {
     let Some(sb) = apfs() else { return };
     let main = sb.repo("main", &[]);

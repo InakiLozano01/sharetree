@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use common::*;
 
@@ -181,6 +182,22 @@ fn included_repo(sb: &Sandbox) -> (PathBuf, PathBuf) {
     (main, worktree)
 }
 
+fn reshare_output(sb: &Sandbox, worktree: &Path, stderr: &str) -> String {
+    if cfg!(target_os = "macos") {
+        return stderr.to_owned();
+    }
+    let git_dir = sb.git(worktree, &["rev-parse", "--absolute-git-dir"]);
+    let log = PathBuf::from(git_dir.trim()).join("sharetree-reshare.log");
+    for _ in 0..3000 {
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        if text.contains("sharetree: shared ") {
+            return text;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{} never got the reshare output", log.display());
+}
+
 #[test]
 fn every_snippet_is_valid_and_includes_then_reshares_the_new_worktree() {
     for snippet in snippets() {
@@ -198,12 +215,20 @@ fn every_snippet_is_valid_and_includes_then_reshares_the_new_worktree() {
             snippet.agent
         );
         let included = stderr.find("sharetree: include:");
-        let reshared = stderr.find("sharetree: shared ");
+        assert!(included.is_some(), "{}: {stderr}", snippet.agent);
+        let reshared = reshare_output(&sb, &worktree, &stderr);
         assert!(
-            included.is_some() && reshared > included,
-            "{}: {stderr}",
+            reshared.contains("sharetree: shared "),
+            "{}: {reshared}",
             snippet.agent
         );
+        if cfg!(target_os = "macos") {
+            assert!(
+                stderr.find("sharetree: shared ") > included,
+                "{}: {stderr}",
+                snippet.agent
+            );
+        }
     }
 }
 

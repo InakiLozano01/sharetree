@@ -806,7 +806,6 @@ fn created_branch(forward: &[OsString]) -> Option<String> {
     None
 }
 
-/// Delete a `-b` branch this run created, unless something moved it since.
 fn delete_created_branch(cwd: &Path, name: &str, sha: &str) {
     let r = branch_ref(name);
     if git::rev_parse_commit(cwd, &r).is_ok_and(|now| now == sha) {

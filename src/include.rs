@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
 use crate::git;
 use crate::reflink::{self, CloneError};
@@ -82,6 +82,71 @@ pub fn apply(donor: &Path, dest: &Path, min_size: u64, report: &mut Report) -> R
         }
     }
     Ok(())
+}
+
+pub fn run(args: &[OsString]) -> Result<i32> {
+    let (mut from, mut path, mut min_size) = (None, None, crate::add::DEFAULT_MIN_SIZE);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.to_str() {
+            Some("--from") => {
+                from = Some(it.next().ok_or_else(|| anyhow!("--from requires a path"))?)
+            }
+            Some("--min-size") => {
+                min_size = it
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| anyhow!("--min-size requires a number"))?
+                    .parse()?;
+            }
+            Some(s) if s.starts_with('-') && s.len() > 1 => bail!("include: unknown option {s}"),
+            _ if path.is_none() => path = Some(arg),
+            _ => bail!("include: unexpected argument {}", arg.to_string_lossy()),
+        }
+    }
+    let path = path.ok_or_else(|| {
+        anyhow!("usage: sharetree include [--from <worktree>] [--min-size <bytes>] <worktree>")
+    })?;
+    let cwd = std::env::current_dir()?;
+    let dest = git::toplevel(&cwd.join(path))
+        .ok()
+        .filter(|top| util::canon(top) == util::canon(&cwd.join(path)))
+        .ok_or_else(|| {
+            anyhow!(
+                "{} is not the root of a git worktree",
+                Path::new(path).display()
+            )
+        })?;
+    let donor = match from {
+        Some(f) => git::toplevel(&cwd.join(f))?,
+        None => git::toplevel(&cwd)
+            .ok()
+            .filter(|top| util::canon(top) != util::canon(&dest))
+            .map_or_else(
+                || {
+                    git::list_worktrees(&dest)?
+                        .into_iter()
+                        .find(|w| w.is_main)
+                        .map(|w| w.path)
+                        .ok_or_else(|| anyhow!("no donor worktree found; pass --from"))
+                },
+                Ok,
+            )?,
+    };
+    if util::canon(&donor) == util::canon(&dest) {
+        bail!("the donor and the destination are the same worktree");
+    }
+    if util::canon(&git::common_dir(&donor)?) != util::canon(&git::common_dir(&dest)?) {
+        bail!(
+            "{} belongs to a different repository than {}",
+            dest.display(),
+            donor.display()
+        );
+    }
+    let mut report = Report::default();
+    let result = apply(&donor, &dest, min_size, &mut report);
+    report.announce(&donor);
+    result.map(|()| 0)
 }
 
 fn entries(donor: &Path, list: &Path) -> Result<Vec<Vec<u8>>> {

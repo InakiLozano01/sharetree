@@ -195,6 +195,21 @@ list may place `.env*` files: naming one is your choice.
 
 Unix only. Without a `.worktreeinclude`, `add` behaves as before.
 
+#### `sharetree include <path>`: the same list for an existing worktree
+
+`sharetree include <path>` applies the list to a worktree that `git worktree
+add` or an agent already made. The donor is `--from`, else the worktree you run
+it in, else the main worktree. It places only what is still missing, so it is
+safe to rerun, and it finishes an interrupted run: a leftover
+`.<name>.sharetree-include` is replaced, never left as the entry. A rerun
+copies and clones nothing. A failure exits 1 after printing the notices for
+what was placed. On Windows the command exits 1 with an error.
+
+```
+sharetree include ../repo-feature          # from the main worktree
+sharetree include --from ~/src/repo .      # from anywhere in the same repository
+```
+
 ### `--warm`: ignored build caches
 
 `--warm` reflinks ignored paths (`node_modules`, `target/`, ...) from the donor,

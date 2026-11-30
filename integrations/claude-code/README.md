@@ -16,9 +16,28 @@ With a `WorktreeCreate` hook set, Claude Code stops applying `.worktreeinclude`.
 
 ## What the hooks do
 
-`worktree-create.sh` reads `name` and `cwd` from the hook JSON and creates `<repo>/.claude/worktrees/<name>` on the branch `worktree-<name>` with `sharetree add --no-volume`, from `HEAD`. `<repo>` is the git root of `$CLAUDE_PROJECT_DIR`, then of `cwd`. A worktree of that name that already exists is reopened. A `worktree-<name>` branch that an earlier removal kept is checked out again instead of failing. The last line of stdout is the absolute path and nothing else goes to stdout. Any failure exits non-zero with the reason on stderr.
+`worktree-create.sh` reads `name` and `cwd` from the hook JSON and creates `<repo>/.claude/worktrees/<name>` on the branch `worktree-<name>` with `sharetree add --no-volume`, from the base that `worktree.baseRef` selects. `<repo>` is the git root of `$CLAUDE_PROJECT_DIR`, then of `cwd`. A worktree of that name that already exists is reopened. A `worktree-<name>` branch that an earlier removal kept is checked out again instead of failing. The last line of stdout is the absolute path and nothing else goes to stdout. Any failure exits non-zero with the reason on stderr.
 
 `worktree-remove.sh` reads `worktree_path` and runs `sharetree rm` without force, from the main worktree. Ignored files, such as an included `.env` or `node_modules/`, don't block removal. Modified or untracked files and a lock do. Then the script exits non-zero and says on stderr how to force it (`sharetree rm -f <path>`), so Claude Code reports the removal as failed. After a successful removal of a `worktree-*` branch, the script runs `git branch -d`. If git refuses because the branch is unmerged, the branch stays, stderr says how to delete it, and the script exits 0 because the worktree is gone.
+
+## Settings
+
+`worktree-create.sh` reads `worktree.*` from these files. The highest scope that sets a key wins.
+
+1. Managed: `/Library/Application Support/ClaudeCode/managed-settings.json` on macOS, `/etc/claude-code/managed-settings.json` on Linux. Set `SHARETREE_CLAUDE_MANAGED_SETTINGS` to read another file. `managed-settings.d/` is not read.
+2. Local: `<repo>/.claude/settings.local.json`.
+3. Project: `<repo>/.claude/settings.json`.
+4. User: `$CLAUDE_CONFIG_DIR/settings.json`, or `~/.claude/settings.json`.
+
+A file that isn't a JSON object is skipped with a warning. A key of the wrong type is ignored.
+
+| Key | Effect |
+| --- | --- |
+| `worktree.baseRef` | `"fresh"`, the default, starts from the cached `refs/remotes/origin/HEAD`, and from `HEAD` when that ref is missing or dangling. `"head"` starts from `HEAD`. The script never fetches. An unknown value warns and acts as `"fresh"`. |
+| `worktree.symlinkDirectories` | After creation, each directory that exists in the repository becomes a symlink to it in the worktree. The script skips an entry, with a notice on stderr, when the destination exists (for example because `.worktreeinclude` placed it) or its parent directory is missing. It never creates parents. |
+| `worktree.sparsePaths` | Passed to `sharetree add` as one `--sparse <dir>` each. The worktree is a cone-mode sparse checkout, and the files inside the cone are still reflinked from the donor. |
+
+Entries of the two arrays must be relative paths inside the repository. The script ignores absolute paths and paths with `.` or `..` segments, with a warning. A branch that an earlier removal kept is checked out again, and `baseRef` doesn't apply to it.
 
 ## Clean up subagent worktrees
 
@@ -33,7 +52,7 @@ It passes every registered worktree under `<repo>/.claude/worktrees/` through `w
 
 ## Limits
 
-- The base is `HEAD`. The `worktree.*` settings (`baseRef`, `symlinkDirectories`, `sparsePaths`) are not read yet.
+- `worktree.location` and `worktree.bgIsolation` are not honored. For the two arrays, the array of the highest scope replaces the lower ones. How Claude Code merges them across scopes is unverified.
 - The tests pin this adapter's side of Claude Code's hook contract as documented on 2026-11-30. They can't notice a change in Claude Code.
 - On a filesystem without reflinks, `sharetree add` falls back to plain git, so the worktree is correct but takes full size.
 

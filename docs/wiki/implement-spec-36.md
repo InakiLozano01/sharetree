@@ -8,3 +8,5 @@ On 2026-11-30 Iñaki asked for spec #36 to be implemented in parallel (implement
 - 2026-11-30: worktrees created with `sharetree add` on ext4 fell back to git (no reflinks on that disk).
 - 2026-11-30: #42 merged at `419a63d`; #37 merged at `6be1068`, with follow-up `db21fdb` making the sparse git path also delete its `-b` branch on rollback. Draft PR [#52](https://github.com/InakiLozano01/sharetree/pull/52) opened for the integration branch.
 - 2026-11-30: comment-lint flagged three comments from #42 (`src/add.rs`, `tests/sparse.rs`) at `32b3d49`; left for the final review fix round.
+- 2026-11-30: #44 (macOS reshare) merged at `0c52593`; its CI on macos-latest ran the reshare tests on APFS (run 46427615290). The implementer found that `cargo clippy --target aarch64-apple-darwin` works from the Linux host and caught a bug before CI; the brief now tells macOS tickets to run it.
+- 2026-11-30: implementers commit with their own model's trailer (Sonnet 5.5) instead of the brief's Opus 5.5 line; left as is.

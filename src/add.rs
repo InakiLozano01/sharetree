@@ -983,6 +983,10 @@ mod engine {
             return Ok(CheckoutOutcome::Unpopulated(status.code().unwrap_or(1)));
         }
         let mut lifecycle = Lifecycle::Planned.advance(Lifecycle::Registered)?;
+        let created = created_branch(&a.forward).and_then(|name| {
+            let sha = git::rev_parse_commit(cwd, &branch_ref(&name)).ok()?;
+            Some((name, sha))
+        });
         trace.phase("register+scan target", t);
 
         let prepared = (|| -> Result<_> {
@@ -1009,12 +1013,12 @@ mod engine {
             }
             Ok((status, _, _)) => {
                 let _ = lifecycle.advance(Lifecycle::RolledBack);
-                rollback_registration(cwd, dest);
+                rollback_registration(cwd, dest, created.as_ref());
                 return Ok(CheckoutOutcome::Unpopulated(status.code().unwrap_or(1)));
             }
             Err(e) => {
                 let _ = lifecycle.advance(Lifecycle::RolledBack);
-                rollback_registration(cwd, dest);
+                rollback_registration(cwd, dest, created.as_ref());
                 return Err(e);
             }
         };
@@ -1071,7 +1075,38 @@ mod engine {
         Ok(CheckoutOutcome::Populated(hook_code))
     }
 
-    fn rollback_registration(cwd: &Path, dest: &Path) {
+    fn branch_ref(name: &str) -> OsString {
+        format!("refs/heads/{name}").into()
+    }
+
+    fn created_branch(forward: &[OsString]) -> Option<String> {
+        let mut args = forward.iter();
+        while let Some(arg) = args.next() {
+            let Some(flags) = arg.to_str().and_then(|s| s.strip_prefix('-')) else {
+                continue;
+            };
+            if flags.starts_with('-') {
+                continue;
+            }
+            for (i, flag) in flags.char_indices() {
+                match flag {
+                    'B' => return None,
+                    'b' => {
+                        let attached = &flags[i + 1..];
+                        return if attached.is_empty() {
+                            args.next()?.to_str().map(String::from)
+                        } else {
+                            Some(attached.to_string())
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
+    fn rollback_registration(cwd: &Path, dest: &Path, created: Option<&(String, String)>) {
         let _lock = register_lock(cwd)
             .inspect_err(|e| {
                 eprintln!(
@@ -1092,6 +1127,23 @@ mod engine {
         );
         if let Err(e) = removed {
             eprintln!("sharetree: warning: could not remove the unfinished worktree: {e:#}");
+            return;
+        }
+        if let Some((name, sha)) = created {
+            let r = branch_ref(name);
+            if git::rev_parse_commit(cwd, &r).is_ok_and(|now| now == *sha) {
+                if let Err(e) = git::output(
+                    cwd,
+                    &[
+                        OsStr::new("update-ref"),
+                        OsStr::new("-d"),
+                        &r,
+                        OsStr::new(sha),
+                    ],
+                ) {
+                    eprintln!("sharetree: warning: could not delete the branch {name}: {e:#}");
+                }
+            }
         }
     }
 

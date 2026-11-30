@@ -32,6 +32,7 @@ pub struct AddArgs {
     pub overlay: bool,
     pub windows_clone: bool,
     pub internal: bool,
+    pub sparse: Vec<OsString>,
 }
 
 impl AddArgs {
@@ -119,6 +120,15 @@ pub fn parse(args: &[OsString]) -> Result<AddArgs> {
             Some("--overlay") => a.overlay = true,
             Some("--windows-clone") => a.windows_clone = true,
             Some("--no-volume") => a.no_volume = true,
+            Some("--sparse") => {
+                i += 1;
+                a.sparse.push(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--sparse requires a directory"))?
+                        .clone(),
+                );
+            }
+            Some(s) if s.starts_with("--sparse=") => a.sparse.push(OsString::from(&s[9..])),
             Some("--from") => {
                 i += 1;
                 let p = args
@@ -192,6 +202,9 @@ pub fn run(args: &[OsString]) -> Result<i32> {
     let a = parse(args)?;
     if a.path.is_none() {
         bail!("usage: sharetree add [<options>] <path> [<commit-ish>]");
+    }
+    if !a.sparse.is_empty() && (a.no_checkout || a.orphan || a.overlay) {
+        bail!("--sparse cannot be combined with --no-checkout, --orphan or --overlay");
     }
     let (code, made) = if a.overlay {
         #[cfg(target_os = "linux")]
@@ -675,9 +688,93 @@ impl Placement {
     }
 }
 
+fn set_sparse(dest: &Path, dirs: &[OsString]) -> Result<()> {
+    let mut args: Vec<&OsStr> = ["sparse-checkout", "set", "--cone", "--"]
+        .map(OsStr::new)
+        .into();
+    args.extend(dirs.iter().map(OsString::as_os_str));
+    git::output(dest, &args).context("setting up the sparse checkout")?;
+    Ok(())
+}
+
+/// Plain git has no sparse option on `worktree add`: register, set the cone, then populate.
+fn delegate_sparse(a: &AddArgs, cwd: &Path) -> Result<CheckoutOutcome> {
+    let dest = cwd.join(a.path.as_ref().expect("checked by caller"));
+    let mut args: Vec<OsString> = Vec::new();
+    if a.internal {
+        args.extend(["-c".into(), "core.hooksPath=/dev/null".into()]);
+    }
+    args.extend(["worktree".into(), "add".into(), "--no-checkout".into()]);
+    args.extend(a.forward.iter().cloned());
+    if a.separator {
+        args.push("--".into());
+    }
+    args.push(dest.as_os_str().to_owned());
+    args.extend(a.commitish.iter().cloned());
+    let status = git::run_inherit(cwd, &args)?;
+    if !status.success() {
+        return Ok(CheckoutOutcome::Delegated(status));
+    }
+    let populated = (|| -> Result<ExitStatus> {
+        set_sparse(&dest, &a.sparse)?;
+        let mut reset = git::cmd(&dest);
+        reset.args(["reset", "--hard", "--no-recurse-submodules"]);
+        if a.quiet {
+            reset.arg("--quiet");
+        }
+        reset
+            .stdin(std::process::Stdio::null())
+            .status()
+            .context("failed to run git reset")
+    })();
+    match populated {
+        // a failing post-checkout hook keeps the worktree, as in plain git
+        Ok(status) if status.success() => {
+            if a.internal {
+                return Ok(CheckoutOutcome::Delegated(status));
+            }
+            let head = git::rev_parse_commit(&dest, OsStr::new("HEAD"))?;
+            let hook = git::run_inherit(
+                &dest,
+                &[
+                    "hook",
+                    "run",
+                    "--ignore-missing",
+                    "post-checkout",
+                    "--",
+                    &"0".repeat(head.len()),
+                    &head,
+                    "1",
+                ],
+            )?;
+            Ok(CheckoutOutcome::Delegated(hook))
+        }
+        result => {
+            let removed = git::output(
+                cwd,
+                &[
+                    OsStr::new("worktree"),
+                    OsStr::new("remove"),
+                    OsStr::new("--force"),
+                    OsStr::new("--force"),
+                    OsStr::new("--"),
+                    dest.as_os_str(),
+                ],
+            );
+            if let Err(e) = removed {
+                eprintln!("sharetree: warning: could not remove the unfinished worktree: {e:#}");
+            }
+            result.map(CheckoutOutcome::Delegated)
+        }
+    }
+}
+
 fn delegate(a: &AddArgs, cwd: &Path, why: &str) -> Result<CheckoutOutcome> {
     if !a.quiet {
         eprintln!("sharetree: {why}; running plain `git worktree add`");
+    }
+    if !a.sparse.is_empty() {
+        return delegate_sparse(a, cwd);
     }
     let mut args: Vec<OsString> = Vec::new();
     if a.internal {
@@ -986,6 +1083,9 @@ mod engine {
         trace.phase("register+scan target", t);
 
         let prepared = (|| -> Result<_> {
+            if !a.sparse.is_empty() {
+                super::set_sparse(dest, &a.sparse)?;
+            }
             let target = git::rev_parse_commit(dest, OsStr::new("HEAD"))?;
             let scanned = match early {
                 Some(Ok(scanned)) if scanned.sha == target => Ok(scanned),
@@ -1721,6 +1821,14 @@ mod tests {
         assert_eq!(a.commitish, Some("HEAD~1".into()));
         assert!(a.warm && a.verbose);
         assert_eq!(a.from, Some(PathBuf::from("../main")));
+    }
+
+    #[test]
+    fn sparse_directories_are_not_forwarded_to_git() {
+        let a = parse(&os(&["--sparse", "a", "--sparse=b/c", "wt"])).unwrap();
+        assert_eq!(a.sparse, os(&["a", "b/c"]));
+        assert_eq!(a.git_args, os(&["wt"]));
+        assert!(parse(&os(&["wt", "--sparse"])).is_err());
     }
 
     #[test]

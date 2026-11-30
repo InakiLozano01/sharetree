@@ -20,6 +20,8 @@ mod util;
 mod volume;
 mod winclone;
 
+#[cfg(unix)]
+mod include;
 #[cfg(any(unix, windows))]
 mod reflink;
 #[cfg(unix)]
@@ -28,3 +30,5 @@ mod warm;
 #[cfg(target_os = "linux")]
 mod linux;
 mod overlay;
+#[cfg(target_os = "macos")]
+mod swap;

@@ -23,6 +23,8 @@ add      Create a worktree like `git worktree add`, reflinking every tracked fil
          donor worktree already holds. Every clone is hashed against the target blob
          before git is told it is up to date; git writes everything else. Falls back
          to plain `git worktree add` when the filesystem cannot reflink.
+         Unix: ignored files listed in the donor's .worktreeinclude (gitignore syntax,
+         .env* allowed) are cloned or copied in before post-checkout.
          --from <wt>   donor worktree (default: best of current, main, recent ones)
          --warm        also reflink ignored build caches (policy: .sharetree.toml)
          --min-size N  only reflink files of at least N bytes (default 2049)
@@ -42,9 +44,11 @@ rm       Remove a worktree: same safety checks as `git worktree remove`, then th
          directory is renamed into a trash dir and deleted in the background.
 ls       List worktrees with the bytes only they hold (where measurable).
 du       Show apparent size (what `du` reports) next to exclusive bytes.
-reshare  Linux: re-share files git rewrote, using FIDEDUPERANGE against a donor.
-         --all scans the repository's checkouts on this filesystem once.
-         The kernel verifies byte equality. The Git index is read-only.
+reshare  Re-share files git rewrote against a donor. Linux deduplicates in place
+         with FIDEDUPERANGE: the kernel verifies byte equality and the Git index
+         is read-only. macOS swaps in a verified clone and records its new stat
+         in the Git index. --all scans the repository's checkouts on this
+         filesystem once.
 doctor   Filesystem, backend `add` would use, volume, and dependency-store advice
          (pnpm, npm, yarn, bun, uv, pip, cargo, go).
 mount    Remount overlay worktrees after a reboot (the login unit runs --all).

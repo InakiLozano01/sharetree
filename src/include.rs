@@ -100,9 +100,8 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         }
         i += 1;
     }
-    let path = path.ok_or_else(|| {
-        anyhow!("usage: sharetree include [--from <worktree>] <worktree>")
-    })?;
+    let path =
+        path.ok_or_else(|| anyhow!("usage: sharetree include [--from <worktree>] <worktree>"))?;
     let cwd = std::env::current_dir()?;
     let dest = git::toplevel(&cwd.join(path))
         .ok()

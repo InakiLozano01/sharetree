@@ -6,11 +6,11 @@ Each snippet calls `sharetree-setup.sh` in this directory. The script changes in
 
 - exits 0 with a notice when `sharetree` is not on the `PATH`, so a committed config does not fail for teammates without it;
 - exits 0 with a notice when that directory is the main worktree, because `include` has no donor there. This covers an agent that runs the script in the repository root, and Sculptor's clone and in-place modes;
-- runs `sharetree include .` and then `sharetree reshare`, and fails if either fails.
+- runs `sharetree include .` and then `sharetree reshare`, and fails if `include` fails, or on macOS if `reshare` does.
 
 Unix only: `include` is Unix only and `reshare` runs on Linux and macOS. An agent that already applies `.worktreeinclude` itself (Codex app, Conductor) is unaffected, because `include` never overwrites an existing file.
 
-`reshare` runs in the foreground, so setup finishes only after the sharing is done. `sharetree setup git-hook` (#45) is a background alternative for repositories where an agent's setup step is not configurable. This directory does not use it.
+`reshare` runs like the [git hook](../../README.md#sharetree-setup-git-hook-agents-with-no-worktree-hook) runs it: in the background on Linux, so setup does not wait for it, with its output in `sharetree-reshare.log` in the worktree's git directory (`git rev-parse --absolute-git-dir`), and in the foreground on macOS, so the swap finishes before anyone writes there. `sharetree setup git-hook` is the alternative for repositories where an agent's setup step is not configurable. This directory does not use it.
 
 ## Install
 

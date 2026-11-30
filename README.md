@@ -180,9 +180,15 @@ list may place `.env*` files: naming one is your choice.
 
 - **Cloned where possible, copied otherwise.** On ext4 or tmpfs every entry is
   copied. One notice reports how many entries were copied and how many bytes.
-  Files under `--min-size` bytes are always copied.
+  Files of every size are cloned where the filesystem can; `--min-size` does not
+  apply to the include list.
 - **Phases:** checkout, include, `--warm`, then the `post-checkout` hook, so a
   hook that runs `npm ci` or a build finds `.env` and the caches in place.
+  One exception: when `add` falls back to plain `git worktree add` (no
+  reflinks, a `reference-transaction` or `post-index-change` hook, and the other
+  reasons listed under "How it works"), git runs the `post-checkout` hook
+  itself, so the list is placed after the hook. `--sparse` keeps the order
+  above.
 - **Never overwritten.** An existing destination is kept and named in a notice.
 - **Entries appear complete.** Each is staged as `.<name>.sharetree-include`
   and renamed into place when finished.
@@ -193,13 +199,16 @@ list may place `.env*` files: naming one is your choice.
   Linux). Symlinks are copied as they are.
 - **A failure prints one warning and keeps the worktree.**
 
-Unix only. Without a `.worktreeinclude`, `add` behaves as before.
+Unix only. Without a `.worktreeinclude`, `add` places nothing extra. With one,
+the plain `git worktree add` fallback stays plain git, and the list is placed
+after it.
 
 #### `sharetree include <path>`: the same list for an existing worktree
 
 `sharetree include <path>` applies the list to a worktree that `git worktree
-add` or an agent already made. The donor is `--from`, else the worktree you run
-it in, else the main worktree. It places only what is still missing, so it is
+add` or an agent already made. The donor is `--from` (or `--from=<path>`), else
+the worktree you run it in, else the main worktree. It places only what is
+still missing, so it is
 safe to rerun, and it finishes an interrupted run: a leftover
 `.<name>.sharetree-include` is replaced, never left as the entry. A rerun
 copies and clones nothing. A failure exits 1 after printing the notices for
@@ -229,9 +238,13 @@ acts only when git reports the null object ID as the previous ref and the
 checkout is a linked worktree, which is what a new worktree looks like.
 `git switch` and `git checkout` do nothing extra. For a new worktree it runs
 `sharetree include .`, then `sharetree reshare .`: in the background on Linux,
-so the tool that made the worktree is not blocked and the reshare output is
-discarded, and in the foreground on macOS, so the swap finishes before anyone
-writes there.
+so the tool that made the worktree is not blocked, and in the foreground on
+macOS, so the swap finishes before anyone writes there. The background
+reshare writes its output to `sharetree-reshare.log` in the worktree's git
+directory (`git rev-parse --absolute-git-dir`), so a failure leaves a trace.
+`sharetree add` runs include and reshare itself, so the hook does nothing when
+`add` invoked it (it checks `SHARETREE_IN_ADD`, which `add` sets for its own
+`post-checkout` run). It still acts for plain `git worktree add`.
 
 - **Chains to your hook.** An existing `post-checkout` is renamed to
   `post-checkout.sharetree-orig` and run last with its arguments; its exit
@@ -305,7 +318,8 @@ donor scoring:
    the destination’s sparse and conversion rules and excludes donor paths with
    local edits or missing files. It skips worktrees with mostly modified files.
 4. **Plan.** A target file is cloned only when all of these hold:
-   - it is a regular file of at least `--min-size` bytes;
+   - it is a regular file of at least `--min-size` bytes (on macOS, smaller
+     files still ride along in a directory clone, see step 5);
    - a donor file with the same blob is unmodified (matched by blob id, so
      renamed files count);
    - it is inside the sparse-checkout cone;
@@ -320,11 +334,13 @@ donor scoring:
    is checked again after cloning, and the clone is thrown away if the donor
    changed meanwhile. On macOS, a donor directory that holds only files this
    step would clone from the same path is cloned with one `clonefile` call
-   instead. An untracked, ignored or modified entry, a symlink, or a tracked
-   file below `--min-size` keeps that directory, and every directory above it,
-   on the file-by-file path. The directory clone is walked again and discarded
-   if it holds anything else. `SHARETREE_TRACE=1` prints a `dir clone` line for
-   each directory.
+   instead. Tracked files below `--min-size` ride along in that clone when the
+   directory also holds a file the plan clones (`--min-size` is a Btrfs
+   concern, not an APFS one), and they are verified like every other file. An
+   untracked, ignored or modified entry or a symlink keeps that directory, and
+   every directory above it, on the file-by-file path. The directory clone is
+   walked again and discarded if it holds anything else. `SHARETREE_TRACE=1`
+   prints a `dir clone` line for each directory.
 6. **Verify.** Up to 16 threads hash *each clone's own bytes* in-process:
    collision-detecting SHA-1 (sha1-checked, the sha1dc algorithm git ships)
    or SHA-256, by the repository's object format. Size, type and exec bit must

@@ -8,7 +8,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::backend::{self, Decision, Hint};
 use crate::config::{Config, Volume};
 use crate::util::Trace;
-use crate::{git, util, volume};
+use crate::{git, interrupt, util, volume};
 
 pub const DEFAULT_MIN_SIZE: u64 = 2049;
 
@@ -711,8 +711,10 @@ fn delegate_sparse(a: &AddArgs, cwd: &Path) -> Result<CheckoutOutcome> {
     }
     args.push(dest.as_os_str().to_owned());
     args.extend(a.commitish.iter().cloned());
+    interrupt::begin();
     let status = git::run_inherit(cwd, &args)?;
     if !status.success() {
+        interrupt::check()?;
         return Ok(CheckoutOutcome::Delegated(status));
     }
     let created = created_branch(&a.forward).and_then(|name| {
@@ -720,20 +722,25 @@ fn delegate_sparse(a: &AddArgs, cwd: &Path) -> Result<CheckoutOutcome> {
         Some((name, sha))
     });
     let populated = (|| -> Result<ExitStatus> {
+        interrupt::pause("registered");
+        interrupt::check()?;
         set_sparse(&dest, &a.sparse)?;
+        interrupt::pause("checkout");
+        interrupt::check()?;
         let mut reset = git::cmd(&dest);
         reset.args(["reset", "--hard", "--no-recurse-submodules"]);
         if a.quiet {
             reset.arg("--quiet");
         }
-        reset
-            .stdin(std::process::Stdio::null())
-            .status()
-            .context("failed to run git reset")
+        let status = interrupt::status(reset.stdin(std::process::Stdio::null()))
+            .context("failed to run git reset")?;
+        interrupt::check()?;
+        Ok(status)
     })();
     match populated {
         // a failing post-checkout hook keeps the worktree, as in plain git
         Ok(status) if status.success() => {
+            interrupt::commit();
             if a.internal {
                 return Ok(CheckoutOutcome::Delegated(status));
             }
@@ -859,6 +866,7 @@ mod engine {
     use crate::attrs;
     use crate::git::{self, Entry, Tree, MODE_EXEC};
     use crate::index;
+    use crate::interrupt;
     use crate::reflink::{self, CloneError};
     use crate::util::{self, bytes_to_path, human, Trace};
     use crate::volume;
@@ -1123,6 +1131,7 @@ mod engine {
             }
             Err(e) => return Err(e.context("cannot lock worktree registration")),
         };
+        interrupt::begin();
         let t = Instant::now();
         let (status, early) = std::thread::scope(|s| {
             let h = s.spawn(move || {
@@ -1134,6 +1143,7 @@ mod engine {
         });
         let status = status?;
         if !status.success() {
+            interrupt::check()?;
             return Ok(CheckoutOutcome::Unpopulated(status.code().unwrap_or(1)));
         }
         let mut lifecycle = Lifecycle::Planned.advance(Lifecycle::Registered)?;
@@ -1144,6 +1154,8 @@ mod engine {
         trace.phase("register+scan target", t);
 
         let prepared = (|| -> Result<_> {
+            interrupt::pause("registered");
+            interrupt::check()?;
             if !a.sparse.is_empty() {
                 super::set_sparse(dest, &a.sparse)?;
             }
@@ -1158,14 +1170,18 @@ mod engine {
                     eprintln!("sharetree: warning: seeding skipped: {e:#}");
                     SeedReport::default()
                 });
+            interrupt::pause("checkout");
+            interrupt::check()?;
             let t = Instant::now();
             let status = checkout(dest, a, &mut report)?;
+            interrupt::check()?;
             trace.phase("checkout", t);
             Ok((status, target, report))
         })();
         let (target, report) = match prepared {
             Ok((status, target, report)) if status.success() => {
                 lifecycle = lifecycle.advance(Lifecycle::Populated)?;
+                interrupt::commit();
                 (target, report)
             }
             Ok((status, _, _)) => {
@@ -1671,6 +1687,7 @@ mod engine {
                 .with_context(|| format!("mkdir {}", String::from_utf8_lossy(dir)))?;
         }
         trace.phase("mkdir", t);
+        interrupt::pause("cloning");
 
         let t = Instant::now();
         let next = AtomicUsize::new(0);
@@ -1684,7 +1701,7 @@ mod engine {
                     let mut mine = Vec::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= plan.len() || stop.load(Ordering::Relaxed) {
+                        if i >= plan.len() || stop.load(Ordering::Relaxed) || interrupt::pending() {
                             break;
                         }
                         let p = &plan[i];
@@ -1721,7 +1738,7 @@ mod engine {
         report.cloned = cloned.len();
         report.unsupported = unsupported.load(Ordering::Relaxed);
         trace.phase("clone", t);
-        if cloned.is_empty() {
+        if cloned.is_empty() || interrupt::pending() {
             return Ok(report);
         }
 
@@ -1736,6 +1753,9 @@ mod engine {
                     loop {
                         let k = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&i) = cloned.get(k) else { break };
+                        if interrupt::pending() {
+                            break;
+                        }
                         let p = &plan[i];
                         if let Some(clone) = index::verify_clone(dest, p.dst, p.entry, fmt) {
                             mine.push(clone);
@@ -1747,6 +1767,9 @@ mod engine {
         });
         let verified = verified.into_inner().expect("lock");
         trace.phase("verify", t);
+        if interrupt::pending() {
+            return Ok(report);
+        }
 
         let t = Instant::now();
         let seeded = index::seed_worktree(dest, verified, fmt)?;
@@ -1774,7 +1797,7 @@ mod engine {
         }
         git.stdin(std::process::Stdio::null());
 
-        let mut status = git.status().context("failed to run git reset")?;
+        let mut status = interrupt::status(&mut git).context("failed to run git reset")?;
         if !status.success()
             && report.index_written
             && !git::succeeds(dest, &["ls-files", "--cached", "--"])
@@ -1787,7 +1810,7 @@ mod engine {
             report.cloned = 0;
             report.verified = 0;
             report.bytes = 0;
-            status = git.status().context("failed to run git reset")?;
+            status = interrupt::status(&mut git).context("failed to run git reset")?;
         }
 
         if status.success()
@@ -1795,7 +1818,7 @@ mod engine {
             && !git::succeeds(dest, &["diff-index", "--cached", "--quiet", "HEAD", "--"])
         {
             eprintln!("sharetree: warning: index differs from HEAD after checkout; resetting");
-            status = git.status().context("failed to run git reset")?;
+            status = interrupt::status(&mut git).context("failed to run git reset")?;
         }
         Ok(status)
     }

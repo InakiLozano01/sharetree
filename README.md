@@ -225,6 +225,16 @@ donor scoring:
    registration. `git hook run post-checkout` then gets the stock arguments. A
    failing hook returns its exit code and leaves the completed worktree in place.
 
+**Interrupting `add`.** On Unix, SIGINT, SIGTERM, SIGHUP, SIGQUIT and SIGPIPE
+are handled from the moment git registers the worktree until the checkout
+finishes. sharetree stops the git it started (also when only its own pid was
+signalled), removes the registration and the half-written directory, deletes
+the branch `-b` created if it still points at its starting commit, and exits
+with 128 plus the signal number, so the same command can be run again at once.
+A second signal exits immediately. A signal after the checkout keeps the
+finished worktree and stops a running `post-checkout` hook. The plain
+`git worktree add` fallback stays git's own behaviour.
+
 **Why the clones are re-read.** A reflinked file starts with an empty page
 cache, even when the donor is cached, so hashing it reads the data from disk
 again (and decompresses it on compressed Btrfs). Hashing the donor instead

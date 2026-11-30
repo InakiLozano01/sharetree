@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 
+use crate::interrupt::Interrupted;
 use crate::{add, advise, reshare, rm, setup, space};
 
 const USAGE: &str = "\
@@ -99,7 +100,7 @@ pub fn run() -> i32 {
         Ok(code) => code,
         Err(e) => {
             eprintln!("sharetree: {e:#}");
-            1
+            e.downcast_ref::<Interrupted>().map_or(1, |i| i.0)
         }
     }
 }

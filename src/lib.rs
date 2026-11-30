@@ -11,6 +11,7 @@ mod devdrive;
 mod git;
 mod hash;
 mod index;
+mod interrupt;
 mod reshare;
 mod rm;
 mod setup;

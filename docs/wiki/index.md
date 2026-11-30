@@ -9,6 +9,7 @@ A dated record of decisions, findings and friction from agent sessions. Pages de
 - [interrupted-add](interrupted-add.md): what a signal during `sharetree add` left behind, reproduced 2026-11-30.
 - [agent-worktree-surfaces](agent-worktree-surfaces.md): which coding agents let sharetree replace or follow worktree creation.
 - [include-module](include-module.md): how `src/include.rs` selects and places entries, for tickets #40 and #41.
+- [add-phases](add-phases.md): which path `sharetree add` takes and where include, warm, the hook and the summary run.
 
 ## Environment
 - [dev-host](dev-host.md): the VPS toolchain and how reflink tests run there.

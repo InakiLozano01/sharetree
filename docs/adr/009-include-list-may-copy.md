@@ -1,0 +1,3 @@
+# 009 Let the include list copy what the user names
+
+`.worktreeinclude` is a list the user writes, and agents such as Claude Code already copy those files (including `.env`) into each new worktree. Apply the include list before the `post-checkout` hook so setup commands find the files. Clone each entry where the filesystem can and copy it otherwise, reporting the copied entries and bytes. The credential veto and reflink-only rule of [warm caches](005-relocatable-warm-caches.md) still apply to `--warm`; they do not apply to entries the user listed by name. Never overwrite an existing destination, so a repeated run only places what is missing.

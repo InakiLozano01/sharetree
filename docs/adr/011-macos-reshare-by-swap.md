@@ -1,0 +1,3 @@
+# 011 Reshare on macOS by swapping in a verified clone
+
+APFS has no kernel deduplication that compares and shares in one locked step, as Linux `FIDEDUPERANGE` does. Clone the donor's file to a temporary name, hash the clone against the blob, exchange it with the target using `renamex_np(RENAME_SWAP)`, and then check that the swapped-out file still held that blob, swapping back if it did not. The new inode changes the file's stat, so record the new stat in the index through `index.lock`. A write that reaches the old inode after the swap is lost, so hooks run macOS reshare before handing the worktree back, while on Linux they may run it in the background.

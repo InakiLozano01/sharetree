@@ -71,7 +71,6 @@ fn clean_directories_are_cloned_whole() {
     stock_add(&sb, &main, &sb.p("stock"));
     assert_equivalent(&sb, &sb.p("stock"), &sb.p("cow"));
     assert_eq!(reflinked(&err), 15, "{err}");
-    // docs/ holds a tracked symlink, so only bin/ and src/ qualify.
     assert_eq!(dir_clones(&err), ["bin", "src"], "{err}");
 }
 

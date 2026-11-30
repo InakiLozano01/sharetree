@@ -703,6 +703,8 @@ mod engine {
 
     use super::{delegate, AddArgs, CheckoutOutcome, CloneProbe, DEFAULT_MIN_SIZE};
     use crate::attrs;
+    #[cfg(target_os = "macos")]
+    use crate::dirclone;
     use crate::git::{self, Entry, Tree, MODE_EXEC};
     use crate::index;
     use crate::reflink::{self, CloneError};
@@ -1495,6 +1497,23 @@ mod engine {
             return Ok(report);
         }
 
+        #[cfg(target_os = "macos")]
+        let covered: HashSet<usize> = {
+            let t = Instant::now();
+            let same: HashSet<&[u8]> = plan
+                .iter()
+                .filter(|p| p.src == p.dst)
+                .map(|p| p.dst)
+                .collect();
+            let cloned = dirclone::clone_dirs(donor.path, dest, &same, trace);
+            trace.phase("clone dirs", t);
+            plan.iter()
+                .enumerate()
+                .filter(|(_, p)| p.src == p.dst && dirclone::within(&cloned, p.dst))
+                .map(|(i, _)| i)
+                .collect()
+        };
+
         let t = Instant::now();
         let mut dirs: Vec<&[u8]> = plan
             .iter()
@@ -1513,6 +1532,22 @@ mod engine {
         let ok_count = AtomicUsize::new(0);
         let unsupported = AtomicUsize::new(0);
         let cloned: Mutex<Vec<usize>> = Mutex::new(Vec::with_capacity(plan.len()));
+        let place = |i: usize, create_mode: u32| {
+            let p = &plan[i];
+            let dst = dest.join(bytes_to_path(p.dst));
+            #[cfg(target_os = "macos")]
+            {
+                if covered.contains(&i) {
+                    return reflink::reset_tracked(&dst, create_mode);
+                }
+            }
+            reflink::clone_tracked(
+                &donor.path.join(bytes_to_path(&p.src)),
+                &dst,
+                create_mode,
+                p.entry.size,
+            )
+        };
         std::thread::scope(|s| {
             for _ in 0..util::workers(plan.len()) {
                 s.spawn(|| {
@@ -1522,18 +1557,12 @@ mod engine {
                         if i >= plan.len() || stop.load(Ordering::Relaxed) {
                             break;
                         }
-                        let p = &plan[i];
-                        let create_mode = if p.entry.mode == MODE_EXEC {
+                        let create_mode = if plan[i].entry.mode == MODE_EXEC {
                             0o777
                         } else {
                             0o666
                         };
-                        match reflink::clone_tracked(
-                            &donor.path.join(bytes_to_path(&p.src)),
-                            &dest.join(bytes_to_path(p.dst)),
-                            create_mode,
-                            p.entry.size,
-                        ) {
+                        match place(i, create_mode) {
                             Ok(()) => {
                                 ok_count.fetch_add(1, Ordering::Relaxed);
                                 mine.push(i);

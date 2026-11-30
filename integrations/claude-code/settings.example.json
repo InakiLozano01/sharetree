@@ -1,0 +1,24 @@
+{
+  "hooks": {
+    "WorktreeCreate": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh /ABSOLUTE/PATH/TO/sharetree/integrations/claude-code/worktree-create.sh"
+          }
+        ]
+      }
+    ],
+    "WorktreeRemove": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh /ABSOLUTE/PATH/TO/sharetree/integrations/claude-code/worktree-remove.sh"
+          }
+        ]
+      }
+    ]
+  }
+}

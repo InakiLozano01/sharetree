@@ -158,8 +158,9 @@ pub fn clone_dir(src: &Path, dst: &Path) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 pub fn reset_metadata(path: &Path, mode: u32) -> io::Result<()> {
+    use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let c = CString::new(path.as_os_str().as_bytes())?;
     if unsafe { libc::lchflags(c.as_ptr(), 0) } != 0 {
         return Err(io::Error::last_os_error());
     }

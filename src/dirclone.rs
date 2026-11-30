@@ -131,8 +131,6 @@ pub fn within(dirs: &HashSet<Vec<u8>>, path: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use super::*;
 
     fn found(on_disk: &[&str], planned: &[&str]) -> Vec<String> {

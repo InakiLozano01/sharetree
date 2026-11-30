@@ -210,7 +210,13 @@ donor scoring:
    `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows) on up to 8 threads. Each new
    file is created with git's mode (0666 or 0777, minus the umask). The donor
    is checked again after cloning, and the clone is thrown away if the donor
-   changed meanwhile.
+   changed meanwhile. On macOS, a donor directory that holds only files this
+   step would clone from the same path is cloned with one `clonefile` call
+   instead. An untracked, ignored or modified entry, a symlink, or a tracked
+   file below `--min-size` keeps that directory, and every directory above it,
+   on the file-by-file path. The directory clone is walked again and discarded
+   if it holds anything else. `SHARETREE_TRACE=1` prints a `dir clone` line for
+   each directory.
 6. **Verify.** Up to 16 threads hash *each clone's own bytes* in-process:
    collision-detecting SHA-1 (sha1-checked, the sha1dc algorithm git ships)
    or SHA-256, by the repository's object format. Size, type and exec bit must
@@ -547,12 +553,15 @@ need checkout conversion. Binary or `-text` files can be cloned.
 | Linux | ext4, tmpfs, NFS, ... | plain `git worktree add` plus a hint (tmpfs and ext4 tested) | nothing copied | no | FIEMAP estimate or n/a |
 | Linux | ext4 etc. **with `sharetree setup volume`** | `--into-volume` / `auto_volume` / the prompt: reflink inside a Btrfs or XFS loop image, with a seed donor (both tested, including ext4) | reflink inside the volume | FIDEDUPERANGE inside the volume | `btrfs filesystem du` / FIEMAP |
 | Linux | ext4, tmpfs **with `--overlay`** | fuse-overlayfs over a base checkout (tested on Linux) | — | no | upper dir size |
-| macOS | APFS | `fclonefileat` per file, then flags and xattrs stripped | reflink | not yet | not measurable (use `df`) |
+| macOS | APFS | `clonefile` per exact directory, else `fclonefileat` per file, then flags and xattrs stripped | reflink | not yet | not measurable (use `df`) |
 | Windows | NTFS | plain `git worktree add` plus a hint | — | no | not measurable |
 | Windows | ReFS Dev Drive (**`sharetree setup devdrive`**) | Plain checkout with `--into-volume`, block cloning with `--windows-clone` (ReFS execution pending) | — | no | not measurable |
 
 Native macOS CI sets `SHARETREE_REQUIRE_APFS=1`. The CLI identity test requires
 an APFS fixture, 15 verified clones, and a checkout equivalent to stock Git.
+The directory-clone tests require the same fixture and check that directories
+are cloned whole, that untracked and ignored entries never reach the new
+worktree, and that a failed verification is rewritten by Git.
 The separate xattr regression requires a working clone probe and verifies that
 the clone strips extended attributes. Local runs with the gate unset can skip
 these tests when their fixtures lack filesystem support.

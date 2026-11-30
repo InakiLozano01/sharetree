@@ -1,0 +1,15 @@
+{
+  "name": "sharetree-opencode-worktrees",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.4.3",
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3"
+  }
+}

@@ -19,6 +19,8 @@ mod util;
 mod volume;
 mod winclone;
 
+#[cfg(all(unix, any(target_os = "macos", test)))]
+mod dirclone;
 #[cfg(unix)]
 mod include;
 #[cfg(any(unix, windows))]

@@ -8,6 +8,11 @@ use super::{CloneError, PendingFile};
 pub(super) const CLONE_NAME: &str = "reflink";
 pub(super) const PROBE_LEN: usize = 4096;
 
+#[cfg(target_os = "macos")]
+const CLONE_NOFOLLOW: u32 = 0x0001;
+#[cfg(target_os = "macos")]
+const CLONE_NOOWNERCOPY: u32 = 0x0002;
+
 fn is_unsupported_errno(code: i32) -> bool {
     [
         libc::ENOTSUP,
@@ -99,8 +104,6 @@ pub(super) fn clone_into_new<'a>(
     use std::ffi::CString;
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
-    const CLONE_NOFOLLOW: u32 = 0x0001;
-    const CLONE_NOOWNERCOPY: u32 = 0x0002;
     extern "C" {
         fn fclonefileat(
             srcfd: libc::c_int,
@@ -122,22 +125,48 @@ pub(super) fn clone_into_new<'a>(
     if rc != 0 {
         return Err(classify(io::Error::last_os_error()));
     }
-    let normalize = || -> io::Result<File> {
-        if unsafe { libc::lchflags(c.as_ptr(), 0) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        strip_xattrs(&c)?;
-        let mode = create_mode & !crate::util::umask() & 0o7777;
-        fs::set_permissions(dst, fs::Permissions::from_mode(mode))?;
-        open_no_follow(dst)
-    };
-    match normalize() {
+    match reset_metadata(dst, create_mode).and_then(|()| open_no_follow(dst)) {
         Ok(file) => Ok(PendingFile::new(dst, file)),
         Err(e) => {
             let _ = fs::remove_file(dst);
             Err(CloneError::Io(e))
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn clone_dir(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
+            -> libc::c_int;
+    }
+    let src = CString::new(src.as_os_str().as_bytes())?;
+    let dst = CString::new(dst.as_os_str().as_bytes())?;
+    match unsafe {
+        clonefile(
+            src.as_ptr(),
+            dst.as_ptr(),
+            CLONE_NOFOLLOW | CLONE_NOOWNERCOPY,
+        )
+    } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn reset_metadata(path: &Path, mode: u32) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(path.as_os_str().as_bytes())?;
+    if unsafe { libc::lchflags(c.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    strip_xattrs(&c)?;
+    let mode = mode & !crate::util::umask() & 0o7777;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
 #[cfg(target_os = "macos")]

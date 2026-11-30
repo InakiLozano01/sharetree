@@ -1,0 +1,24 @@
+name = "New Sharetree Worktree"
+title = "{{branch_name}}"
+
+[[panes]]
+id = "main"
+type = "terminal"
+directory = "{{repo}}"
+commands = [
+  "sharetree add -b {{branch_name}} ../{{branch_name}} {{base_branch}}",
+  "cd ../{{branch_name}}",
+]
+
+[params.repo]
+type = "repo"
+description = "Repository path"
+
+[params.base_branch]
+type = "branch"
+description = "Base branch to branch from"
+
+[params.branch_name]
+type = "text"
+description = "New branch name"
+default = "my-feature"

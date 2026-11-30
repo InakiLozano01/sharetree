@@ -1,6 +1,6 @@
 # Phases of `sharetree add`
 
-Dated 2026-11-30, true at `InakiLozano01/sharetree@CODE_SHA` on branch `impl/review` (fix round after the two-axis review of spec #36). Read it with `src/add.rs`: `dispatch` chooses the path, `engine::create` is the clone engine, `delegate` and `delegate_staged` are the plain-git paths.
+Dated 2026-11-30, true at `InakiLozano01/sharetree@fae9fe409` on branch `impl/review` (fix round after the two-axis review of spec #36). Read it with `src/add.rs`: `dispatch` chooses the path, `engine::create` is the clone engine, `delegate` and `delegate_staged` are the plain-git paths.
 
 ## Which path runs
 

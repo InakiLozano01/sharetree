@@ -15,6 +15,7 @@ usage:
   sharetree ls [--no-size]
   sharetree du [--all] [--raw] [<path>...]
   sharetree reshare [<worktree> | --all] [--from <worktree>] [--dry-run] [--min-size <bytes>] [-v]
+  sharetree include [--from <worktree>] [--min-size <bytes>] <worktree>
   sharetree doctor [<path>]
   sharetree mount [--unmount] (--all | <worktree>...)
   sharetree setup volume|devdrive|status|mount|teardown|auto ...   (`sharetree setup help`)
@@ -49,6 +50,10 @@ reshare  Re-share files git rewrote against a donor. Linux deduplicates in place
          is read-only. macOS swaps in a verified clone and records its new stat
          in the Git index. --all scans the repository's checkouts on this
          filesystem once.
+include  Unix only. Apply the donor's .worktreeinclude to an existing worktree (made
+         by plain git or an agent). Places only what is still missing, so it is safe
+         to rerun and finishes an interrupted run. The donor is --from, else the
+         current worktree, else the main one.
 doctor   Filesystem, backend `add` would use, volume, and dependency-store advice
          (pnpm, npm, yarn, bun, uv, pip, cargo, go).
 mount    Remount overlay worktrees after a reboot (the login unit runs --all).
@@ -77,6 +82,12 @@ pub fn run() -> i32 {
         "ls" | "list" => space::run_ls(rest),
         "du" => space::run_du(rest),
         "reshare" => reshare::run(rest),
+        #[cfg(unix)]
+        "include" => crate::include::run(rest),
+        #[cfg(not(unix))]
+        "include" => Err(anyhow::anyhow!(
+            "`sharetree include` is not supported on Windows"
+        )),
         "doctor" => advise::run_doctor(rest),
         "setup" => setup::run(rest),
         #[cfg(target_os = "linux")]

@@ -359,3 +359,131 @@ fn entries_outside_the_sparse_cone_are_skipped() {
         "{err}"
     );
 }
+
+fn plain_worktree(sb: &Sandbox, main: &Path, name: &str) -> PathBuf {
+    let wt = sb.p(name);
+    sb.git(
+        main,
+        &["worktree", "add", "-q", "--detach", &wt.to_string_lossy()],
+    );
+    wt
+}
+
+fn include(sb: &Sandbox, from: &Path, wt: &Path) -> String {
+    sb.sharetree_ok(from, &["include", &wt.to_string_lossy()])
+}
+
+#[test]
+fn include_places_the_list_in_a_plain_git_worktree() {
+    let sb = Sandbox::home();
+    let main = include_repo(&sb, ".env\nlocal/\n");
+    write(&main.join(".env"), b"SECRET=1\n");
+    write(&main.join("local/blob"), &bytes(6, 3000));
+    let wt = plain_worktree(&sb, &main, "plain");
+    assert!(!wt.join(".env").exists());
+
+    let err = include(&sb, &main, &wt);
+    assert_eq!(fs::read(wt.join(".env")).unwrap(), b"SECRET=1\n");
+    assert_eq!(fs::read(wt.join("local/blob")).unwrap(), bytes(6, 3000));
+    assert!(err.contains("include: copied"), "{err}");
+    assert!(sb.git(&wt, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn include_donor_is_from_else_the_directory_it_runs_in() {
+    let sb = Sandbox::home();
+    let main = include_repo(&sb, ".env\n");
+    write(&main.join(".env"), b"SECRET=1\n");
+    let a = plain_worktree(&sb, &main, "a");
+    let b = plain_worktree(&sb, &main, "b");
+
+    sb.sharetree_ok(
+        &sb.p("."),
+        &[
+            "include".as_ref(),
+            "--from".as_ref(),
+            main.as_os_str(),
+            a.as_os_str(),
+        ],
+    );
+    assert_eq!(fs::read(a.join(".env")).unwrap(), b"SECRET=1\n");
+
+    include(&sb, &main, &b);
+    assert_eq!(fs::read(b.join(".env")).unwrap(), b"SECRET=1\n");
+}
+
+#[test]
+fn a_second_include_changes_nothing_and_reports_nothing_new() {
+    let sb = Sandbox::home();
+    let main = include_repo(&sb, ".env\nlocal/\n");
+    write(&main.join(".env"), b"SECRET=1\n");
+    write(&main.join("local/blob"), &bytes(7, 3000));
+    let wt = plain_worktree(&sb, &main, "plain");
+    include(&sb, &main, &wt);
+    write(&wt.join(".env"), b"EDITED\n");
+    let before = snapshot(&wt);
+
+    let err = include(&sb, &main, &wt);
+    assert_eq!(snapshot(&wt), before);
+    assert_eq!(fs::read(wt.join(".env")).unwrap(), b"EDITED\n");
+    assert!(!err.contains("copied") && !err.contains("cloned"), "{err}");
+}
+
+#[test]
+fn include_finishes_or_replaces_a_leftover_staged_entry() {
+    let sb = Sandbox::home();
+    let main = include_repo(&sb, ".env\nlocal/\n");
+    write(&main.join(".env"), b"SECRET=1\n");
+    write(&main.join("local/blob"), &bytes(8, 3000));
+    let wt = plain_worktree(&sb, &main, "plain");
+    write(&wt.join(".local.sharetree-include/junk"), b"half");
+    write(&wt.join("..env.sharetree-include"), b"stray");
+
+    include(&sb, &main, &wt);
+    assert_eq!(fs::read(wt.join("local/blob")).unwrap(), bytes(8, 3000));
+    assert!(!wt.join("local/junk").exists());
+    assert!(!wt.join(".local.sharetree-include").exists());
+    assert_eq!(fs::read(wt.join(".env")).unwrap(), b"SECRET=1\n");
+    assert!(!wt.join("..env.sharetree-include").exists());
+}
+
+#[test]
+fn include_refuses_a_path_that_is_not_a_worktree_of_the_donor() {
+    let sb = Sandbox::home();
+    let main = include_repo(&sb, ".env\n");
+    write(&main.join(".env"), b"SECRET=1\n");
+    let other = sb.repo("other", &[]);
+    let missing = sb.p("missing");
+
+    for path in [&other, &missing, &main.join("src")] {
+        let out = sb.sharetree(&main, &["include".as_ref(), path.as_os_str()]);
+        assert_eq!(out.status.code(), Some(1), "{}", path.display());
+        assert!(!String::from_utf8_lossy(&out.stderr).is_empty());
+    }
+    assert!(!other.join(".env").exists());
+}
+
+#[test]
+fn the_t3_script_ends_with_included_files_when_add_falls_back_to_git() {
+    let sb = Sandbox::home();
+    let main = include_repo(&sb, ".env\n");
+    write(&main.join(".env"), b"SECRET=1\n");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("integrations/t3/create-worktree.sh");
+    let bin = Path::new(BIN).parent().unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let dest = sb.p("t3wt");
+    let mut cmd = std::process::Command::new("sh");
+    sb.env(&mut cmd);
+    let out = cmd
+        .arg(&script)
+        .current_dir(sb.root())
+        .env("PATH", path)
+        .env("T3_PROJECT_ROOT", &main)
+        .env("T3_WORKTREE_PROJECT_PATH", &dest)
+        .env("T3_WORKTREE_BRANCH", "t3/feature")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(fs::read(dest.join(".env")).unwrap(), b"SECRET=1\n", "{err}");
+}

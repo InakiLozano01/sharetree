@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io;
 use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -14,12 +15,22 @@ impl fmt::Display for Interrupted {
 
 impl std::error::Error for Interrupted {}
 
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+static COMMITTED: AtomicBool = AtomicBool::new(false);
+
+fn exit_code() -> Option<i32> {
+    match SIGNAL.load(SeqCst) {
+        0 => None,
+        sig => Some(128 + sig),
+    }
+}
+
 pub fn pending() -> bool {
-    imp::exit_code().is_some()
+    exit_code().is_some()
 }
 
 pub fn check() -> Result<(), Interrupted> {
-    imp::exit_code().map_or(Ok(()), |code| Err(Interrupted(code)))
+    exit_code().map_or(Ok(()), |code| Err(Interrupted(code)))
 }
 
 pub use imp::{begin, commit};
@@ -42,8 +53,10 @@ mod imp {
     use std::io;
     use std::os::raw::c_int;
     use std::process::{Command, ExitStatus};
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
     use std::sync::Once;
+
+    use super::{exit_code, COMMITTED, SIGNAL};
 
     const SIGNALS: [c_int; 5] = [
         libc::SIGINT,
@@ -53,9 +66,7 @@ mod imp {
         libc::SIGPIPE,
     ];
 
-    static SIGNAL: AtomicI32 = AtomicI32::new(0);
     static CHILD: AtomicI32 = AtomicI32::new(0);
-    static COMMITTED: AtomicBool = AtomicBool::new(false);
 
     extern "C" fn on_signal(sig: c_int) {
         let first = SIGNAL.compare_exchange(0, sig, SeqCst, SeqCst).is_ok();
@@ -85,13 +96,6 @@ mod imp {
         }
     }
 
-    pub fn exit_code() -> Option<i32> {
-        match SIGNAL.load(SeqCst) {
-            0 => None,
-            sig => Some(128 + sig),
-        }
-    }
-
     pub fn status(cmd: &mut Command) -> io::Result<ExitStatus> {
         let mut child = cmd.spawn()?;
         let pid = child.id() as i32;
@@ -118,20 +122,72 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 mod imp {
     use std::io;
+    use std::os::windows::io::AsRawHandle;
     use std::process::{Command, ExitStatus};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::Once;
 
-    pub fn begin() {}
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Console::{
+        SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT,
+    };
+    use windows_sys::Win32::System::Threading::{ExitProcess, TerminateProcess};
 
-    pub fn commit() {}
+    use super::{exit_code, COMMITTED, SIGNAL};
 
-    pub fn exit_code() -> Option<i32> {
-        None
+    const SIGINT: i32 = 2;
+    const SIGBREAK: i32 = 21;
+
+    static CHILD: AtomicUsize = AtomicUsize::new(0);
+
+    fn stop_child() {
+        let child = CHILD.load(SeqCst);
+        if child != 0 {
+            unsafe { TerminateProcess(child as HANDLE, 1) };
+        }
+    }
+
+    extern "system" fn on_event(event: u32) -> BOOL {
+        let sig = match event {
+            CTRL_C_EVENT => SIGINT,
+            CTRL_BREAK_EVENT => SIGBREAK,
+            _ => return 0,
+        };
+        let first = SIGNAL.compare_exchange(0, sig, SeqCst, SeqCst).is_ok();
+        stop_child();
+        if !first || COMMITTED.load(SeqCst) {
+            unsafe { ExitProcess(128 + sig as u32) };
+        }
+        1
+    }
+
+    pub fn begin() {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            unsafe { SetConsoleCtrlHandler(Some(on_event), 1) };
+        });
+        COMMITTED.store(false, SeqCst);
+    }
+
+    pub fn commit() {
+        COMMITTED.store(true, SeqCst);
+        if let Some(code) = exit_code() {
+            unsafe { ExitProcess(code as u32) };
+        }
     }
 
     pub fn status(cmd: &mut Command) -> io::Result<ExitStatus> {
-        cmd.status()
+        let mut child = cmd.spawn()?;
+        CHILD.store(child.as_raw_handle() as usize, SeqCst);
+        if SIGNAL.load(SeqCst) != 0 {
+            stop_child();
+        }
+        let status = child.wait();
+        CHILD.store(0, SeqCst);
+        status
     }
 }

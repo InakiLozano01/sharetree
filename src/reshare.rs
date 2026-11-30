@@ -23,16 +23,13 @@ fn parse(args: &[OsString]) -> Result<ReshareArgs> {
     };
     let mut i = 0;
     while i < args.len() {
+        if let Some((from, used)) = crate::add::from_option(args, i)? {
+            r.from = Some(from);
+            i += used;
+            continue;
+        }
         match args[i].to_str() {
             Some("--all") => r.all = true,
-            Some("--from") => {
-                i += 1;
-                r.from = Some(PathBuf::from(
-                    args.get(i)
-                        .ok_or_else(|| anyhow!("--from requires a path"))?,
-                ));
-            }
-            Some(s) if s.starts_with("--from=") => r.from = Some(PathBuf::from(&s[7..])),
             Some("--dry-run" | "-n") => r.dry_run = true,
             Some("-v" | "--verbose") => r.verbose = true,
             Some("--min-size") => {

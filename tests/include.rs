@@ -261,7 +261,7 @@ fn modes_mtimes_and_xattrs_are_kept() {
 
 #[test]
 fn post_checkout_hook_sees_the_included_file() {
-    let sb = Sandbox::home();
+    let Some(sb) = Sandbox::reflink() else { return };
     let main = include_repo(&sb, ".env\n");
     write(&main.join(".env"), b"SECRET=1\n");
     let log = sb.p("hook.log");
@@ -275,6 +275,85 @@ fn post_checkout_hook_sees_the_included_file() {
 
     add(&sb, &main, "cow");
     assert_eq!(fs::read(&log).unwrap(), b"SECRET=1\n");
+}
+
+#[test]
+fn a_hook_fallback_runs_plain_git_then_places_the_include_list() {
+    let sb = Sandbox::home();
+    let main = include_repo(&sb, ".env\n");
+    write(&main.join(".env"), b"SECRET=1\n");
+    let log = sb.p("hook.log");
+    let hooks = main.join(".git/hooks");
+    let index_hook = hooks.join("post-index-change");
+    write(&index_hook, b"#!/bin/sh\nexit 0\n");
+    fs::set_permissions(&index_hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let hook = hooks.join("post-checkout");
+    write(
+        &hook,
+        format!(
+            "#!/bin/sh\nif [ -e .env ]; then echo present; else echo absent; fi >> '{}'\n",
+            log.display()
+        )
+        .as_bytes(),
+    );
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = add(&sb, &main, "cow");
+    assert!(
+        err.contains("a post-index-change hook is installed; running plain `git worktree add`"),
+        "{err}"
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), "absent\n", "{err}");
+    let placed = fs::read(sb.p("cow/.env")).unwrap();
+    assert_eq!(placed, b"SECRET=1\n", "{err}");
+    assert!(err.contains("sharetree: include:"), "{err}");
+}
+
+#[test]
+fn the_summary_prints_after_include_warm_and_the_hook() {
+    let Some(sb) = Sandbox::reflink() else { return };
+    let main = include_repo(&sb, ".env\n");
+    write(&main.join(".env"), b"SECRET=1\n");
+    write(&main.join("node_modules/pkg/index.js"), &bytes(1, 20_000));
+    let hook = main.join(".git/hooks/post-checkout");
+    write(&hook, b"#!/bin/sh\necho hook-ran >&2\n");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = sb.sharetree_ok(
+        &main,
+        &["add", "--warm", "--detach", &sb.p("cow").to_string_lossy()],
+    );
+    let at = |needle: &str| {
+        err.find(needle)
+            .unwrap_or_else(|| panic!("no {needle:?} in {err}"))
+    };
+    let order = [
+        at("sharetree: include:"),
+        at("sharetree: warm:"),
+        at("hook-ran"),
+        at("sharetree: reflinked "),
+    ];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{err}");
+}
+
+#[test]
+fn small_entries_clone_on_reflink_filesystems() {
+    let Some(sb) = Sandbox::reflink() else { return };
+    let main = include_repo(&sb, ".env\n");
+    write(&main.join(".env"), b"SECRET=1\n");
+    let err = add(&sb, &main, "cow");
+    assert_eq!(fs::read(sb.p("cow/.env")).unwrap(), b"SECRET=1\n");
+    assert!(
+        err.contains("include: copied 0 entries (0 B) and cloned 1 entry"),
+        "{err}"
+    );
+
+    let wt = plain_worktree(&sb, &main, "plain");
+    let err = include(&sb, &main, &wt);
+    assert!(
+        err.contains("include: copied 0 entries (0 B) and cloned 1 entry"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -410,6 +489,35 @@ fn include_donor_is_from_else_the_directory_it_runs_in() {
 
     include(&sb, &main, &b);
     assert_eq!(fs::read(b.join(".env")).unwrap(), b"SECRET=1\n");
+
+    let c = plain_worktree(&sb, &main, "c");
+    sb.sharetree_ok(
+        &sb.p("."),
+        &[
+            "include".to_string(),
+            format!("--from={}", main.display()),
+            c.display().to_string(),
+        ],
+    );
+    assert_eq!(fs::read(c.join(".env")).unwrap(), b"SECRET=1\n");
+}
+
+#[test]
+fn include_takes_no_min_size_option() {
+    let sb = Sandbox::home();
+    let main = include_repo(&sb, ".env\n");
+    let wt = plain_worktree(&sb, &main, "plain");
+    let out = sb.sharetree(
+        &main,
+        &[
+            "include".as_ref(),
+            "--min-size".as_ref(),
+            "1".as_ref(),
+            wt.as_os_str(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown option --min-size"));
 }
 
 #[test]

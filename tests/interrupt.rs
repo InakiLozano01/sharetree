@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -30,6 +30,10 @@ impl Run {
         if let Some(phase) = pause {
             cmd.env("SHARETREE_TEST_PAUSE", phase);
         }
+        Run::spawn(cmd, args)
+    }
+
+    fn spawn(mut cmd: Command, args: &[&str]) -> Run {
         let mut child = cmd
             .args(args)
             .stdin(Stdio::null())
@@ -168,6 +172,69 @@ fn every_signal_before_the_checkout_rolls_back_cow_add() {
         &add_args(&sb, &[]),
         &["registered", "cloning", "checkout"],
     );
+}
+
+fn stall_registration(sb: &Sandbox) -> (String, PathBuf) {
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap()
+        .stdout;
+    let real = String::from_utf8(real).unwrap();
+    let bin = sb.p("stall-bin");
+    let marker = sb.p("registering");
+    let wrapper = bin.join("git");
+    write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1 $2 $3\" = \"worktree add --no-checkout\" ]; then\n\
+             '{real}' branch x HEAD\n\
+             echo registering > '{marker}'\n\
+             exec sleep 600\n\
+             fi\n\
+             exec '{real}' \"$@\"\n",
+            real = real.trim(),
+            marker = marker.display()
+        )
+        .as_bytes(),
+    );
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    (path, marker)
+}
+
+fn interrupt_registration(sb: &Sandbox, args: &[String]) {
+    let main = sb.repo("main", &[]);
+    let (path, marker) = stall_registration(sb);
+    let dest = sb.p("cow");
+    let args = as_strs(args);
+    for sig in SIGNALS {
+        for group in [false, true] {
+            let mut cmd = sb.sharetree_cmd(&main);
+            cmd.env("PATH", &path);
+            let run = Run::spawn(cmd, &args);
+            wait_for_file(&marker);
+            run.signal(sig, group);
+            let code = run.finish();
+            let context = format!("signal {sig} while git registers, group delivery {group}");
+            assert_eq!(code, Some(128 + sig), "{context}");
+            assert_nothing_left(sb, &main, &dest, &context);
+            std::fs::remove_file(&marker).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_signal_while_git_registers_a_sparse_add_deletes_the_branch_it_created() {
+    let sb = Sandbox::home();
+    interrupt_registration(&sb, &sparse_add_args(&sb));
+}
+
+#[test]
+fn a_signal_while_git_registers_a_cow_add_deletes_the_branch_it_created() {
+    let Some(sb) = Sandbox::reflink() else { return };
+    interrupt_registration(&sb, &add_args(&sb, &[]));
 }
 
 fn wait_for_file(path: &Path) -> String {

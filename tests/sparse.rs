@@ -110,7 +110,6 @@ fn sparse_without_a_directory_is_an_error() {
 
 #[test]
 fn failed_sparse_setup_leaves_nothing_behind() {
-    // a glob is not a cone-mode directory, so git refuses it after registration
     let mut fixtures = vec![(Sandbox::home(), "--no-cow")];
     fixtures.extend(Sandbox::reflink().map(|sb| (sb, "--quiet")));
     for (sb, mode) in fixtures {

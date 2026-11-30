@@ -24,8 +24,8 @@ struct Exact<'a> {
 }
 
 impl<'a> Exact<'a> {
-    fn new(files: &'a HashSet<&'a [u8]>) -> Self {
-        let dirs = files.iter().flat_map(|&f| ancestors(f)).collect();
+    fn new(files: &'a HashSet<&'a [u8]>, anchors: &HashSet<&'a [u8]>) -> Self {
+        let dirs = anchors.iter().flat_map(|&f| ancestors(f)).collect();
         Self { files, dirs }
     }
 
@@ -104,9 +104,10 @@ pub fn clone_dirs(
     donor: &Path,
     dest: &Path,
     files: &HashSet<&[u8]>,
+    anchors: &HashSet<&[u8]>,
     trace: &Trace,
 ) -> HashSet<Vec<u8>> {
-    let exact = Exact::new(files);
+    let exact = Exact::new(files, anchors);
     let mut cloned = HashSet::new();
     for rel in exact.find(donor) {
         if crate::interrupt::pending() {
@@ -136,7 +137,7 @@ pub fn within(dirs: &HashSet<Vec<u8>>, path: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    fn found(on_disk: &[&str], planned: &[&str]) -> Vec<String> {
+    fn found(on_disk: &[&str], planned: &[&str], anchors: &[&str]) -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
         for f in on_disk {
             let (name, link) = f.split_once("=>").map_or((*f, None), |(n, t)| (n, Some(t)));
@@ -148,7 +149,8 @@ mod tests {
             }
         }
         let planned: HashSet<&[u8]> = planned.iter().map(|p| p.as_bytes()).collect();
-        Exact::new(&planned)
+        let anchors: HashSet<&[u8]> = anchors.iter().map(|p| p.as_bytes()).collect();
+        Exact::new(&planned, &anchors)
             .find(dir.path())
             .into_iter()
             .map(|d| String::from_utf8(d).unwrap())
@@ -158,7 +160,7 @@ mod tests {
     #[test]
     fn directories_of_planned_files_are_found_outermost() {
         let files = ["src/a/1.bin", "src/a/2.bin", "src/b/3.bin", "bin/tool"];
-        assert_eq!(found(&files, &files), ["bin", "src"]);
+        assert_eq!(found(&files, &files, &files), ["bin", "src"]);
     }
 
     #[test]
@@ -166,7 +168,7 @@ mod tests {
         let planned = ["src/a/1.bin", "src/b/2.bin", "bin/tool"];
         let mut on_disk = planned.to_vec();
         on_disk.push("src/a/notes.txt");
-        assert_eq!(found(&on_disk, &planned), ["bin", "src/b"]);
+        assert_eq!(found(&on_disk, &planned, &planned), ["bin", "src/b"]);
     }
 
     #[test]
@@ -180,6 +182,18 @@ mod tests {
             "src/node_modules/pkg/index.js",
             "bin/tool",
         ];
-        assert_eq!(found(&on_disk, &planned), ["bin", "src/a"]);
+        assert_eq!(found(&on_disk, &planned, &planned), ["bin", "src/a"]);
+    }
+
+    #[test]
+    fn small_files_ride_along_only_in_directories_that_hold_an_anchor() {
+        let all = [
+            "src/a/1.bin",
+            "src/a/tiny.txt",
+            "src/b/tiny.txt",
+            "lone/tiny.txt",
+        ];
+        let anchors = ["src/a/1.bin"];
+        assert_eq!(found(&all, &all, &anchors), ["src/a"]);
     }
 }

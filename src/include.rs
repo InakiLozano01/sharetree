@@ -47,20 +47,19 @@ impl Report {
     }
 }
 
-pub fn apply(donor: &Path, dest: &Path, min_size: u64, report: &mut Report) -> Result<()> {
+pub fn apply(donor: &Path, dest: &Path, report: &mut Report) -> Result<()> {
     let list = donor.join(LIST_FILE);
     if !list.is_file() {
         return Ok(());
     }
     let entries = entries(donor, &list)?;
     let donor_canon = util::canon(donor);
-    let holes: Vec<PathBuf> = git::list_worktrees(donor)?
+    let other_worktrees: Vec<PathBuf> = git::list_worktrees(donor)?
         .iter()
         .map(|w| util::canon(&w.path))
         .filter(|p| *p != donor_canon)
         .collect();
     let mut copier = Copier {
-        min_size,
         clone: true,
         copied_files: 0,
         copied_bytes: 0,
@@ -70,13 +69,13 @@ pub fn apply(donor: &Path, dest: &Path, min_size: u64, report: &mut Report) -> R
         let rel = bytes_to_path(&rel);
         let name = rel.to_string_lossy().into_owned();
         let placed = copier
-            .place(&donor.join(&rel), &dest.join(&rel), &holes)
+            .place(&donor.join(&rel), &dest.join(&rel), &other_worktrees)
             .with_context(|| format!("placing {name}"))?;
         match placed {
             Placed::Skipped(why) => report.skipped.push((name, why)),
-            Placed::Copied => {
+            Placed::Copied(bytes) => {
                 report.copied += 1;
-                report.copied_bytes += copier.copied_bytes;
+                report.copied_bytes += bytes;
             }
             Placed::Cloned => report.cloned += 1,
         }
@@ -85,27 +84,24 @@ pub fn apply(donor: &Path, dest: &Path, min_size: u64, report: &mut Report) -> R
 }
 
 pub fn run(args: &[OsString]) -> Result<i32> {
-    let (mut from, mut path, mut min_size) = (None, None, crate::add::DEFAULT_MIN_SIZE);
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
+    let (mut from, mut path) = (None, None);
+    let mut i = 0;
+    while i < args.len() {
+        if let Some((value, used)) = crate::add::from_option(args, i)? {
+            from = Some(value);
+            i += used;
+            continue;
+        }
+        let arg = &args[i];
         match arg.to_str() {
-            Some("--from") => {
-                from = Some(it.next().ok_or_else(|| anyhow!("--from requires a path"))?)
-            }
-            Some("--min-size") => {
-                min_size = it
-                    .next()
-                    .and_then(|v| v.to_str())
-                    .ok_or_else(|| anyhow!("--min-size requires a number"))?
-                    .parse()?;
-            }
             Some(s) if s.starts_with('-') && s.len() > 1 => bail!("include: unknown option {s}"),
             _ if path.is_none() => path = Some(arg),
             _ => bail!("include: unexpected argument {}", arg.to_string_lossy()),
         }
+        i += 1;
     }
     let path = path.ok_or_else(|| {
-        anyhow!("usage: sharetree include [--from <worktree>] [--min-size <bytes>] <worktree>")
+        anyhow!("usage: sharetree include [--from <worktree>] <worktree>")
     })?;
     let cwd = std::env::current_dir()?;
     let dest = git::toplevel(&cwd.join(path))
@@ -144,7 +140,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         );
     }
     let mut report = Report::default();
-    let result = apply(&donor, &dest, min_size, &mut report);
+    let result = apply(&donor, &dest, &mut report);
     report.announce(&donor);
     result.map(|()| 0)
 }
@@ -231,12 +227,11 @@ fn children(donor: &Path, dir: &[u8], out: &mut Vec<Vec<u8>>) -> io::Result<()> 
 
 enum Placed {
     Skipped(&'static str),
-    Copied,
+    Copied(u64),
     Cloned,
 }
 
 struct Copier {
-    min_size: u64,
     clone: bool,
     copied_files: u64,
     copied_bytes: u64,
@@ -283,7 +278,7 @@ fn restore(src: &Path, dst: &Path, md: &Metadata) -> io::Result<()> {
 }
 
 impl Copier {
-    fn place(&mut self, src: &Path, dst: &Path, holes: &[PathBuf]) -> Result<Placed> {
+    fn place(&mut self, src: &Path, dst: &Path, other_worktrees: &[PathBuf]) -> Result<Placed> {
         let parent_present = dst
             .parent()
             .and_then(|p| p.symlink_metadata().ok())
@@ -297,7 +292,7 @@ impl Copier {
         let md = src.symlink_metadata()?;
         if md.is_dir() {
             let canon = util::canon(src);
-            if holes.iter().any(|h| h.starts_with(&canon)) || holds_repository(src)? {
+            if other_worktrees.iter().any(|w| w.starts_with(&canon)) || holds_repository(src)? {
                 return Ok(Placed::Skipped(NESTED));
             }
         }
@@ -323,7 +318,7 @@ impl Copier {
             let _ = remove_any(&stage);
         })?;
         Ok(if self.copied_files > 0 {
-            Placed::Copied
+            Placed::Copied(self.copied_bytes)
         } else {
             Placed::Cloned
         })
@@ -349,7 +344,7 @@ impl Copier {
     }
 
     fn copy_file(&mut self, src: &Path, dst: &Path, md: &Metadata) -> io::Result<()> {
-        let cloned = self.clone && md.len() >= self.min_size && {
+        let cloned = self.clone && md.len() > 0 && {
             match reflink::clone_tracked(src, dst, 0o600, md.len()) {
                 Ok(()) => true,
                 Err(CloneError::Unsupported(_)) => {
@@ -461,10 +456,9 @@ mod xattr {
 mod tests {
     use super::*;
 
-    fn copier(min_size: u64) -> Copier {
+    fn copier() -> Copier {
         Copier {
-            min_size,
-            clone: true,
+            clone: false,
             copied_files: 0,
             copied_bytes: 0,
             dirs: Vec::new(),
@@ -491,11 +485,11 @@ mod tests {
         let stale = dest.join(".cache.sharetree-include");
         fs::create_dir_all(stale.join("junk")).unwrap();
 
-        let mut c = copier(u64::MAX);
+        let mut c = copier();
         let placed = c
             .place(&src.join("cache"), &dest.join("cache"), &[])
             .unwrap();
-        assert!(matches!(placed, Placed::Copied));
+        assert!(matches!(placed, Placed::Copied(5)));
         assert_eq!(fs::read(dest.join("cache/deep/f")).unwrap(), b"fresh");
         assert!(!stale.exists());
 
@@ -521,7 +515,7 @@ mod tests {
             return;
         }
 
-        let mut c = copier(u64::MAX);
+        let mut c = copier();
         assert!(c
             .place(&src.join("cache"), &dest.join("cache"), &[])
             .is_err());
@@ -535,7 +529,7 @@ mod tests {
         fs::create_dir_all(src.join("tools/inner/.git")).unwrap();
         fs::create_dir_all(&dest).unwrap();
 
-        let mut c = copier(u64::MAX);
+        let mut c = copier();
         let placed = c
             .place(&src.join("tools"), &dest.join("tools"), &[])
             .unwrap();

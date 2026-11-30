@@ -311,7 +311,9 @@ the branch `-b` created if it still points at its starting commit, and exits
 with 128 plus the signal number, so the same command can be run again at once.
 A second signal exits immediately. A signal after the checkout keeps the
 finished worktree and stops a running `post-checkout` hook. The plain
-`git worktree add` fallback stays git's own behaviour.
+`git worktree add` fallback stays git's own behaviour. On Windows, console
+Ctrl+C and Ctrl+Break get the same cleanup and exit with 130 and 149 (128 plus
+SIGINT and SIGBREAK). Closing the console window is not handled.
 
 **Why the clones are re-read.** A reflinked file starts with an empty page
 cache, even when the donor is cached, so hashing it reads the data from disk

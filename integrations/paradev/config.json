@@ -1,0 +1,5 @@
+{
+  "setup": [
+    "sh /ABSOLUTE/PATH/TO/sharetree/integrations/setup-script/sharetree-setup.sh \"$PARADEV_WORKSPACE_PATH\""
+  ]
+}

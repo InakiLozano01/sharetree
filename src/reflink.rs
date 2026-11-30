@@ -11,6 +11,8 @@ mod platform;
 
 #[cfg(unix)]
 pub use platform::clone_preserving;
+#[cfg(target_os = "macos")]
+pub use platform::{clone_dir, reset_metadata};
 pub use platform::{is_plain_file, open_no_follow};
 
 #[derive(Debug)]
@@ -81,6 +83,14 @@ pub fn clone_tracked(
     }
     clone.keep();
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn reset_tracked(dst: &Path, create_mode: u32) -> Result<(), CloneError> {
+    reset_metadata(dst, create_mode).map_err(|e| {
+        let _ = fs::remove_file(dst);
+        CloneError::Io(e)
+    })
 }
 
 pub fn probe(dir: &Path) -> Result<(), String> {

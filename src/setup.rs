@@ -17,6 +17,7 @@ usage:
   sharetree setup mount    [--volume <name>]
   sharetree setup teardown [--volume <name>] [--delete-image] [--force] [--print]
   sharetree setup auto     on|off|ask [--repo]
+  sharetree setup git-hook [--uninstall]
 ";
 
 struct Opts {
@@ -87,6 +88,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         "mount" => mount(rest),
         "teardown" => teardown(rest),
         "auto" => auto(rest),
+        "git-hook" => git_hook(rest),
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             Ok(0)
@@ -592,6 +594,123 @@ fn auto(args: &[OsString]) -> Result<i32> {
         eprintln!("sharetree: note: no volume is configured yet (`sharetree setup volume`)");
     }
     Ok(0)
+}
+
+#[cfg(unix)]
+const HOOK_MARK: &str = "# sharetree git-hook (`sharetree setup git-hook --uninstall` removes it)";
+#[cfg(unix)]
+const HOOK_NAME: &str = "post-checkout";
+#[cfg(unix)]
+const HOOK_ORIG: &str = "post-checkout.sharetree-orig";
+
+#[cfg(unix)]
+fn hook_script(exe: &str) -> String {
+    let exe = exe.replace('\'', r"'\''");
+    let log = r#">"$(git rev-parse --absolute-git-dir)/sharetree-reshare.log""#;
+    let reshare = if cfg!(target_os = "macos") {
+        r#""$st" reshare ."#.to_owned()
+    } else {
+        format!(r#"( trap '' HUP; exec "$st" reshare . ) </dev/null {log} 2>&1 &"#)
+    };
+    format!(
+        r#"#!/bin/sh
+{HOOK_MARK}
+st='{exe}'
+orig="${{0%/*}}/{HOOK_ORIG}"
+case "$1" in
+*[!0]*) ;;
+*)
+	if [ "$3" = 1 ] && [ -z "$SHARETREE_IN_ADD" ] && [ "$(git rev-parse --git-dir)" != "$(git rev-parse --git-common-dir)" ]; then
+		[ -x "$st" ] || st=$(command -v sharetree) || st=
+		if [ -n "$st" ]; then
+			"$st" include . </dev/null
+			{reshare}
+		fi
+	fi ;;
+esac
+[ -x "$orig" ] && exec "$orig" "$@"
+exit 0
+"#
+    )
+}
+
+#[cfg(unix)]
+fn git_hook(args: &[OsString]) -> Result<i32> {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut o = Opts::new(args)?;
+    let uninstall = o.flag("--uninstall");
+    o.finish_empty()?;
+    let dir = git::git_path(&std::env::current_dir()?, "hooks")?;
+    let (hook, orig) = (dir.join(HOOK_NAME), dir.join(HOOK_ORIG));
+    let current = match hook.symlink_metadata() {
+        Ok(_) => Some(fs::read(&hook).with_context(|| format!("read {}", hook.display()))?),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("stat {}", hook.display())),
+    };
+    let ours = current
+        .as_deref()
+        .is_some_and(|c| c.starts_with(format!("#!/bin/sh\n{HOOK_MARK}\n").as_bytes()));
+
+    if uninstall {
+        if current.is_some() && !ours {
+            println!(
+                "git-hook is not installed ({} is not sharetree's)",
+                hook.display()
+            );
+        } else if orig.exists() {
+            fs::rename(&orig, &hook)?;
+            println!("restored the original {}", hook.display());
+        } else if ours {
+            fs::remove_file(&hook)?;
+            println!("removed {}", hook.display());
+        } else {
+            println!("git-hook is not installed");
+        }
+        return Ok(0);
+    }
+
+    let exe = std::env::current_exe()?;
+    let script = hook_script(
+        exe.to_str()
+            .ok_or_else(|| anyhow!("the sharetree path is not valid UTF-8"))?,
+    );
+    if ours && current.as_deref() == Some(script.as_bytes()) {
+        println!("git-hook already installed in {}", hook.display());
+        return Ok(0);
+    }
+    fs::create_dir_all(&dir)?;
+    let chain = current.is_some() && !ours;
+    if chain && orig.exists() {
+        bail!(
+            "{} exists next to an unrelated {HOOK_NAME}; move one of them away first",
+            orig.display()
+        );
+    }
+    let tmp = dir.join(".post-checkout.sharetree-tmp");
+    fs::write(&tmp, &script)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+    if chain {
+        fs::rename(&hook, &orig)?;
+    }
+    fs::rename(&tmp, &hook)?;
+    println!(
+        "installed {}{}",
+        hook.display(),
+        if chain {
+            " (chains to the existing hook)"
+        } else {
+            ""
+        }
+    );
+    Ok(0)
+}
+
+#[cfg(not(unix))]
+fn git_hook(_args: &[OsString]) -> Result<i32> {
+    bail!("`sharetree setup git-hook` is not supported on Windows: include and reshare are Unix-only there")
 }
 
 fn status(args: &[OsString]) -> Result<i32> {
@@ -1170,6 +1289,13 @@ mod tests {
             .unwrap()
             .finish_empty()
             .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_script_quotes_the_executable_path() {
+        let script = hook_script("/a b/it's/sharetree");
+        assert!(script.contains(r"st='/a b/it'\''s/sharetree'"), "{script}");
     }
 
     #[test]

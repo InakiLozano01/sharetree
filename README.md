@@ -73,15 +73,15 @@ the checksums in both PKGBUILDs and regenerate `.SRCINFO`.
 
 ```
 sharetree add [<git worktree add options>] [--from <worktree>] [--warm]
-              [--min-size <bytes>] [--no-cow] [--into-volume | --no-volume]
-              [--overlay] [--windows-clone] [-v] <path> [<commit-ish>]
+              [--min-size <bytes>] [--sparse <dir>] [--no-cow]
+              [--into-volume | --no-volume] [--overlay] [--windows-clone] [-v] <path> [<commit-ish>]
 sharetree rm [-f [-f]] [--sync] <worktree>
 sharetree ls [--no-size]
 sharetree du [--all] [--raw] [<path>...]
 sharetree reshare [<worktree> | --all] [--from <worktree>] [--dry-run] [--min-size <bytes>]
 sharetree doctor [<path>]
 sharetree mount [--unmount] (--all | <worktree>...)
-sharetree setup volume|devdrive|status|mount|teardown|auto ...
+sharetree setup volume|devdrive|status|mount|teardown|auto|git-hook ...
 ```
 
 **`add`** takes every `git worktree add` option (`-b`, `-B`, `--detach`,
@@ -91,7 +91,9 @@ sharetree setup volume|devdrive|status|mount|teardown|auto ...
 |---|---|
 | `--from <wt>` | Clone from this worktree. By default sharetree picks the best of: the current worktree, the main one, and the most recently used others. |
 | `--warm` | Also reflink ignored build caches from the donor. See below. |
+| (`.worktreeinclude`) | Not an option: a file in the donor lists ignored paths every new worktree receives. See [`.worktreeinclude`](#worktreeinclude-ignored-files-every-worktree-needs). |
 | `--min-size N` | Reflink only files of at least N bytes. Default 2049; see "How it works". |
+| `--sparse <dir>` | Create a cone-mode sparse worktree holding only `<dir>` (repeat the option for more). The files inside the cone are still reflinked from the donor. Not with `--no-checkout`, `--orphan` or `--overlay`. |
 | `--no-cow` | Just run `git worktree add`. |
 | `--into-volume` | Put the worktree in the sharetree volume and leave a symlink at `<path>`. See below. |
 | `--no-volume` | Never use the volume, even with `auto_volume = true`. |
@@ -123,21 +125,141 @@ sharetree never recommends a shared cargo `target-dir`, because cargo holds an
 exclusive lock on the build dir for the whole build, so parallel worktree
 builds would wait. `-q` or `SHARETREE_NO_ADVICE=1` silences the hint.
 
-**`reshare`** (Linux) gets sharing back in a worktree where git rewrote files:
-one made by plain `git worktree add`, or after a `git switch` away and back. It
-asks the kernel to deduplicate (`FIDEDUPERANGE`) each unchanged tracked file
-against a donor copy of the same blob. The kernel compares the bytes itself and
-shares only if they are equal, so content cannot change. Sharetree reads Git's
-index without rewriting it. Filesystems that update file timestamps during
-deduplication can make the next `git status` rehash those files once.
+**`reshare`** (Linux and macOS) gets sharing back in a worktree where git
+rewrote files: one made by plain `git worktree add`, or after a `git switch`
+away and back. Each unchanged tracked file is shared with a donor copy of the
+same blob.
+
+On Linux it asks the kernel to deduplicate (`FIDEDUPERANGE`). The kernel
+compares the bytes itself and shares only if they are equal, so content cannot
+change. Sharetree reads Git's index without rewriting it. Filesystems that
+update file timestamps during deduplication can make the next `git status`
+rehash those files once.
+
+On macOS, APFS cannot deduplicate a file in place, so reshare swaps in a
+verified clone. For each file it clones the donor's copy to a temporary name
+beside the target and hashes the clone against the blob. It then exchanges the
+two names with `renamex_np(RENAME_SWAP)` and checks that the file it swapped out
+still held that blob. If something changed the target after `git status` last
+looked, reshare swaps back and leaves your version in place. The clone keeps
+the target's permissions and modification time. Each swapped file is a new
+inode, so reshare records the new stat for those entries in the index under
+`index.lock`, and `git status` stays clean without rehashing them. If Git keeps
+the lock for about half a second or the index cannot be read, the next
+`git status` rehashes those files once. Files that already share all their blocks are
+skipped.
+
+**In-use caveat (macOS).** A process that has a target file open for writing
+keeps writing into the old file once it is swapped out, and that write is lost.
+Run `reshare` before an editor, an agent or a build starts working in the
+worktree, not while it is.
 
 Run `sharetree reshare --all` to scan the repository's worktrees on the current filesystem once and
-deduplicate eligible files by device, blob ID and file size. Each target
+share eligible files by device, blob ID and file size. Each target
 can try up to four donor copies. `--all` takes no worktree argument or
 `--from`. Use `--dry-run` to
-count candidates before the kernel checks byte equality. Reported shared
-bytes describe file ranges. See [space accounting](#why-du-lies-and-how-to-measure)
+count candidates before anything is compared or changed. On Linux, reported
+shared bytes describe file ranges. See [space accounting](#why-du-lies-and-how-to-measure)
 for physical savings.
+
+### `.worktreeinclude`: ignored files every worktree needs
+
+List ignored files such as `.env` in a `.worktreeinclude` file at the root of
+the donor (the worktree you run `add` in, or `--from`), in `.gitignore`
+syntax. Claude Code, Conductor, Codex and Cline read the same file.
+
+```
+.env*
+config/local.json
+node_modules/
+```
+
+`add` places each entry that is both listed and ignored. Tracked files and
+listed files that git does not ignore are left alone. Unlike `--warm`, this
+list may place `.env*` files: naming one is your choice.
+
+- **Cloned where possible, copied otherwise.** On ext4 or tmpfs every entry is
+  copied. One notice reports how many entries were copied and how many bytes.
+  Files of every size are cloned where the filesystem can; `--min-size` does not
+  apply to the include list.
+- **Phases:** checkout, include, `--warm`, then the `post-checkout` hook, so a
+  hook that runs `npm ci` or a build finds `.env` and the caches in place.
+  One exception: when `add` falls back to plain `git worktree add` (no
+  reflinks, a `reference-transaction` or `post-index-change` hook, and the other
+  reasons listed under "How it works"), git runs the `post-checkout` hook
+  itself, so the list is placed after the hook. `--sparse` keeps the order
+  above.
+- **Never overwritten.** An existing destination is kept and named in a notice.
+- **Entries appear complete.** Each is staged as `.<name>.sharetree-include`
+  and renamed into place when finished.
+- **Skipped, with a notice:** entries that hold a nested repository or another
+  worktree, and entries whose parent directory is not in the new worktree
+  (for example outside a sparse checkout).
+- **Kept:** modes, modification times and extended attributes (`user.*` on
+  Linux). Symlinks are copied as they are.
+- **A failure prints one warning and keeps the worktree.**
+
+Unix only. Without a `.worktreeinclude`, `add` places nothing extra. With one,
+the plain `git worktree add` fallback stays plain git, and the list is placed
+after it.
+
+#### `sharetree include <path>`: the same list for an existing worktree
+
+`sharetree include <path>` applies the list to a worktree that `git worktree
+add` or an agent already made. The donor is `--from` (or `--from=<path>`), else
+the worktree you run it in, else the main worktree. It places only what is
+still missing, so it is
+safe to rerun, and it finishes an interrupted run: a leftover
+`.<name>.sharetree-include` is replaced, never left as the entry. A rerun
+copies and clones nothing. A failure exits 1 after printing the notices for
+what was placed. On Windows the command exits 1 with an error.
+
+```
+sharetree include ../repo-feature          # from the main worktree
+sharetree include --from ~/src/repo .      # from anywhere in the same repository
+```
+
+Claude Code worktrees: see [integrations/claude-code](integrations/claude-code/README.md).
+
+### `sharetree setup git-hook`: agents with no worktree hook
+
+VS Code, Copilot CLI, Gemini CLI, Junie, Amp, Cline and Codex CLI create
+worktrees with plain `git worktree add` and offer no hook of their own. Run
+this once in the repository (Linux and macOS):
+
+```
+sharetree setup git-hook             # install
+sharetree setup git-hook --uninstall # remove it and restore the previous hook
+```
+
+It installs a `post-checkout` hook in the repository's hooks directory
+(`core.hooksPath` is respected, and no global setting is touched). The hook
+acts only when git reports the null object ID as the previous ref and the
+checkout is a linked worktree, which is what a new worktree looks like.
+`git switch` and `git checkout` do nothing extra. For a new worktree it runs
+`sharetree include .`, then `sharetree reshare .`: in the background on Linux,
+so the tool that made the worktree is not blocked, and in the foreground on
+macOS, so the swap finishes before anyone writes there. The background
+reshare writes its output to `sharetree-reshare.log` in the worktree's git
+directory (`git rev-parse --absolute-git-dir`), so a failure leaves a trace.
+`sharetree add` runs include and reshare itself, so the hook does nothing when
+`add` invoked it (it checks `SHARETREE_IN_ADD`, which `add` sets for its own
+`post-checkout` run). It still acts for plain `git worktree add`.
+
+- **Chains to your hook.** An existing `post-checkout` is renamed to
+  `post-checkout.sharetree-orig` and run last with its arguments; its exit
+  status is the hook's exit status. `--uninstall` renames it back, byte for
+  byte.
+- **Idempotent.** A second install changes nothing. A `post-checkout` that
+  sharetree did not write is never overwritten or removed.
+- **Not for tools that reinstall hooks.** husky and similar tools rewrite
+  their hooks directory and drop this hook; run install again after them. A
+  relative `core.hooksPath` is resolved by git inside each worktree, so use an
+  untracked or absolute directory.
+- **Only new worktrees.** Worktrees that already exist keep their files. Run
+  `sharetree include <path>` and `sharetree reshare <path>` for those.
+
+Agents that run a setup script after their own `git worktree add` (Codex app, Cursor, Conductor, Paradev, Zed, Windsurf, Sculptor, vibe-kanban): see [integrations/setup-script](integrations/setup-script/README.md).
 
 ### `--warm`: ignored build caches
 
@@ -196,7 +318,8 @@ donor scoring:
    the destination’s sparse and conversion rules and excludes donor paths with
    local edits or missing files. It skips worktrees with mostly modified files.
 4. **Plan.** A target file is cloned only when all of these hold:
-   - it is a regular file of at least `--min-size` bytes;
+   - it is a regular file of at least `--min-size` bytes (on macOS, smaller
+     files still ride along in a directory clone, see step 5);
    - a donor file with the same blob is unmodified (matched by blob id, so
      renamed files count);
    - it is inside the sparse-checkout cone;
@@ -209,7 +332,15 @@ donor scoring:
    `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows) on up to 8 threads. Each new
    file is created with git's mode (0666 or 0777, minus the umask). The donor
    is checked again after cloning, and the clone is thrown away if the donor
-   changed meanwhile.
+   changed meanwhile. On macOS, a donor directory that holds only files this
+   step would clone from the same path is cloned with one `clonefile` call
+   instead. Tracked files below `--min-size` ride along in that clone when the
+   directory also holds a file the plan clones (`--min-size` is a Btrfs
+   concern, not an APFS one), and they are verified like every other file. An
+   untracked, ignored or modified entry or a symlink keeps that directory, and
+   every directory above it, on the file-by-file path. The directory clone is
+   walked again and discarded if it holds anything else. `SHARETREE_TRACE=1`
+   prints a `dir clone` line for each directory.
 6. **Verify.** Up to 16 threads hash *each clone's own bytes* in-process:
    collision-detecting SHA-1 (sha1-checked, the sha1dc algorithm git ships)
    or SHA-256, by the repository's object format. Size, type and exec bit must
@@ -223,6 +354,18 @@ donor scoring:
    retries with an empty index. A failed population rolls back the worktree
    registration. `git hook run post-checkout` then gets the stock arguments. A
    failing hook returns its exit code and leaves the completed worktree in place.
+
+**Interrupting `add`.** On Unix, SIGINT, SIGTERM, SIGHUP, SIGQUIT and SIGPIPE
+are handled from the moment git registers the worktree until the checkout
+finishes. sharetree stops the git it started (also when only its own pid was
+signalled), removes the registration and the half-written directory, deletes
+the branch `-b` created if it still points at its starting commit, and exits
+with 128 plus the signal number, so the same command can be run again at once.
+A second signal exits immediately. A signal after the checkout keeps the
+finished worktree and stops a running `post-checkout` hook. The plain
+`git worktree add` fallback stays git's own behaviour. On Windows, console
+Ctrl+C and Ctrl+Break get the same cleanup and exit with 130 and 149 (128 plus
+SIGINT and SIGBREAK). Closing the console window is not handled.
 
 **Why the clones are re-read.** A reflinked file starts with an empty page
 cache, even when the donor is cached, so hashing it reads the data from disk
@@ -546,12 +689,15 @@ need checkout conversion. Binary or `-text` files can be cloned.
 | Linux | ext4, tmpfs, NFS, ... | plain `git worktree add` plus a hint (tmpfs and ext4 tested) | nothing copied | no | FIEMAP estimate or n/a |
 | Linux | ext4 etc. **with `sharetree setup volume`** | `--into-volume` / `auto_volume` / the prompt: reflink inside a Btrfs or XFS loop image, with a seed donor (both tested, including ext4) | reflink inside the volume | FIDEDUPERANGE inside the volume | `btrfs filesystem du` / FIEMAP |
 | Linux | ext4, tmpfs **with `--overlay`** | fuse-overlayfs over a base checkout (tested on Linux) | — | no | upper dir size |
-| macOS | APFS | `fclonefileat` per file, then flags and xattrs stripped | reflink | not yet | not measurable (use `df`) |
+| macOS | APFS | `clonefile` per exact directory, else `fclonefileat` per file, then flags and xattrs stripped | reflink | swap in a verified clone (tested in CI) | not measurable (use `df`) |
 | Windows | NTFS | plain `git worktree add` plus a hint | — | no | not measurable |
 | Windows | ReFS Dev Drive (**`sharetree setup devdrive`**) | Plain checkout with `--into-volume`, block cloning with `--windows-clone` (ReFS execution pending) | — | no | not measurable |
 
 Native macOS CI sets `SHARETREE_REQUIRE_APFS=1`. The CLI identity test requires
 an APFS fixture, 15 verified clones, and a checkout equivalent to stock Git.
+The directory-clone tests require the same fixture and check that directories
+are cloned whole, that untracked and ignored entries never reach the new
+worktree, and that a failed verification is rewritten by Git.
 The separate xattr regression requires a working clone probe and verifies that
 the clone strips extended attributes. Local runs with the gate unset can skip
 these tests when their fixtures lack filesystem support.

@@ -1,0 +1,5 @@
+{
+  "setup-worktree-unix": [
+    "sh /ABSOLUTE/PATH/TO/sharetree/integrations/setup-script/sharetree-setup.sh ."
+  ]
+}

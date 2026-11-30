@@ -176,3 +176,15 @@ fn refs_worktree_uses_verified_clones_and_keeps_edits_isolated() {
     assert_eq!(fs::read(donor_file).unwrap(), contents);
     assert_eq!(fs::read(stock.join("data.bin")).unwrap(), contents);
 }
+
+#[test]
+fn include_is_unsupported_and_exits_1() {
+    let root = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_sharetree"))
+        .args(["include", "."])
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not supported on Windows"));
+}

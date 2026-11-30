@@ -606,10 +606,11 @@ const HOOK_ORIG: &str = "post-checkout.sharetree-orig";
 #[cfg(unix)]
 fn hook_script(exe: &str) -> String {
     let exe = exe.replace('\'', r"'\''");
+    let log = r#">"$(git rev-parse --absolute-git-dir)/sharetree-reshare.log""#;
     let reshare = if cfg!(target_os = "macos") {
-        r#""$st" reshare ."#
+        r#""$st" reshare ."#.to_owned()
     } else {
-        r#"( trap '' HUP; exec "$st" reshare . ) </dev/null >/dev/null 2>&1 &"#
+        format!(r#"( trap '' HUP; exec "$st" reshare . ) </dev/null {log} 2>&1 &"#)
     };
     format!(
         r#"#!/bin/sh
@@ -619,7 +620,7 @@ orig="${{0%/*}}/{HOOK_ORIG}"
 case "$1" in
 *[!0]*) ;;
 *)
-	if [ "$3" = 1 ] && [ "$(git rev-parse --git-dir)" != "$(git rev-parse --git-common-dir)" ]; then
+	if [ "$3" = 1 ] && [ -z "$SHARETREE_IN_ADD" ] && [ "$(git rev-parse --git-dir)" != "$(git rev-parse --git-common-dir)" ]; then
 		[ -x "$st" ] || st=$(command -v sharetree) || st=
 		if [ -n "$st" ]; then
 			"$st" include . </dev/null

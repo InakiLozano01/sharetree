@@ -109,6 +109,9 @@ pub fn clone_dirs(
     let exact = Exact::new(files);
     let mut cloned = HashSet::new();
     for rel in exact.find(donor) {
+        if crate::interrupt::pending() {
+            break;
+        }
         let shown = String::from_utf8_lossy(&rel).into_owned();
         match exact.try_clone(donor, dest, &rel) {
             Ok(()) => {

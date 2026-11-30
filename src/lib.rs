@@ -29,3 +29,5 @@ mod warm;
 #[cfg(target_os = "linux")]
 mod linux;
 mod overlay;
+#[cfg(target_os = "macos")]
+mod swap;

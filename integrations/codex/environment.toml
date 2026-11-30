@@ -1,0 +1,5 @@
+version = 1
+name = "sharetree"
+
+[setup]
+script = '''sh /ABSOLUTE/PATH/TO/sharetree/integrations/setup-script/sharetree-setup.sh "${CODEX_WORKTREE_PATH:-.}"'''

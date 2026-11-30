@@ -1,0 +1,10 @@
+[
+  {
+    "label": "sharetree include and reshare",
+    "command": "sh",
+    "args": ["/ABSOLUTE/PATH/TO/sharetree/integrations/setup-script/sharetree-setup.sh", "$ZED_WORKTREE_ROOT"],
+    "hooks": ["create_worktree"],
+    "reveal": "no_focus",
+    "hide": "on_success"
+  }
+]

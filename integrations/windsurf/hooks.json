@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "post_setup_worktree": [
+      {
+        "command": "sh /ABSOLUTE/PATH/TO/sharetree/integrations/setup-script/sharetree-setup.sh .",
+        "show_output": true
+      }
+    ]
+  }
+}

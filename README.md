@@ -212,6 +212,8 @@ sharetree include --from ~/src/repo .      # from anywhere in the same repositor
 
 Claude Code worktrees: see [integrations/claude-code](integrations/claude-code/README.md).
 
+Agents that run a setup script after their own `git worktree add` (Codex app, Cursor, Conductor, Paradev, Zed, Windsurf, Sculptor, vibe-kanban): see [integrations/setup-script](integrations/setup-script/README.md).
+
 ### `--warm`: ignored build caches
 
 `--warm` reflinks ignored paths (`node_modules`, `target/`, ...) from the donor,

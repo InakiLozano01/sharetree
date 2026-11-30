@@ -124,20 +124,41 @@ sharetree never recommends a shared cargo `target-dir`, because cargo holds an
 exclusive lock on the build dir for the whole build, so parallel worktree
 builds would wait. `-q` or `SHARETREE_NO_ADVICE=1` silences the hint.
 
-**`reshare`** (Linux) gets sharing back in a worktree where git rewrote files:
-one made by plain `git worktree add`, or after a `git switch` away and back. It
-asks the kernel to deduplicate (`FIDEDUPERANGE`) each unchanged tracked file
-against a donor copy of the same blob. The kernel compares the bytes itself and
-shares only if they are equal, so content cannot change. Sharetree reads Git's
-index without rewriting it. Filesystems that update file timestamps during
-deduplication can make the next `git status` rehash those files once.
+**`reshare`** (Linux and macOS) gets sharing back in a worktree where git
+rewrote files: one made by plain `git worktree add`, or after a `git switch`
+away and back. Each unchanged tracked file is shared with a donor copy of the
+same blob.
+
+On Linux it asks the kernel to deduplicate (`FIDEDUPERANGE`). The kernel
+compares the bytes itself and shares only if they are equal, so content cannot
+change. Sharetree reads Git's index without rewriting it. Filesystems that
+update file timestamps during deduplication can make the next `git status`
+rehash those files once.
+
+On macOS, APFS cannot deduplicate a file in place, so reshare swaps in a
+verified clone. For each file it clones the donor's copy to a temporary name
+beside the target and hashes the clone against the blob. It then exchanges the
+two names with `renamex_np(RENAME_SWAP)` and checks that the file it swapped out
+still held that blob. If something changed the target after `git status` last
+looked, reshare swaps back and leaves your version in place. The clone keeps
+the target's permissions and modification time. Each swapped file is a new
+inode, so reshare records the new stat for those entries in the index under
+`index.lock`, and `git status` stays clean without rehashing them. If Git keeps
+the lock for about half a second or the index cannot be read, the next
+`git status` rehashes those files once. Files that already share all their blocks are
+skipped.
+
+**In-use caveat (macOS).** A process that has a target file open for writing
+keeps writing into the old file once it is swapped out, and that write is lost.
+Run `reshare` before an editor, an agent or a build starts working in the
+worktree, not while it is.
 
 Run `sharetree reshare --all` to scan the repository's worktrees on the current filesystem once and
-deduplicate eligible files by device, blob ID and file size. Each target
+share eligible files by device, blob ID and file size. Each target
 can try up to four donor copies. `--all` takes no worktree argument or
 `--from`. Use `--dry-run` to
-count candidates before the kernel checks byte equality. Reported shared
-bytes describe file ranges. See [space accounting](#why-du-lies-and-how-to-measure)
+count candidates before anything is compared or changed. On Linux, reported
+shared bytes describe file ranges. See [space accounting](#why-du-lies-and-how-to-measure)
 for physical savings.
 
 ### `--warm`: ignored build caches
@@ -547,7 +568,7 @@ need checkout conversion. Binary or `-text` files can be cloned.
 | Linux | ext4, tmpfs, NFS, ... | plain `git worktree add` plus a hint (tmpfs and ext4 tested) | nothing copied | no | FIEMAP estimate or n/a |
 | Linux | ext4 etc. **with `sharetree setup volume`** | `--into-volume` / `auto_volume` / the prompt: reflink inside a Btrfs or XFS loop image, with a seed donor (both tested, including ext4) | reflink inside the volume | FIDEDUPERANGE inside the volume | `btrfs filesystem du` / FIEMAP |
 | Linux | ext4, tmpfs **with `--overlay`** | fuse-overlayfs over a base checkout (tested on Linux) | — | no | upper dir size |
-| macOS | APFS | `fclonefileat` per file, then flags and xattrs stripped | reflink | not yet | not measurable (use `df`) |
+| macOS | APFS | `fclonefileat` per file, then flags and xattrs stripped | reflink | swap in a verified clone (tested in CI) | not measurable (use `df`) |
 | Windows | NTFS | plain `git worktree add` plus a hint | — | no | not measurable |
 | Windows | ReFS Dev Drive (**`sharetree setup devdrive`**) | Plain checkout with `--into-volume`, block cloning with `--windows-clone` (ReFS execution pending) | — | no | not measurable |
 

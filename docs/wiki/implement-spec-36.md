@@ -17,3 +17,5 @@ On 2026-11-30 Iñaki asked for spec #36 to be implemented in parallel (implement
 - 2026-11-30: #43's directory clone only qualifies directories with no tracked file under `--min-size`, so it rarely triggers in real repositories; queued for the final review fix round.
 - 2026-11-30: dispatched the last tickets #39, #45, #49 from `2a1d9e9`.
 - Friction seen across implementers: `gh issue view`/`gh pr view`/`gh pr edit` fail on the Projects-classic deprecation (use REST); the reflink image lacked `jq` (added); integration moving during work forced repeated merges.
+- 2026-11-30: #45 (`setup git-hook`) merged at `3bf26e6`, #49 (setup-script snippets) at `d459d27`. #49 reshares in the foreground because #45 did not exist yet when it was written; queued for the fix round together with skipping the hook's second include and reshare when `sharetree add` itself runs it.
+- 2026-11-30: three agents (#49, the retro, #39) died on HTTP 403 "T3 account or model unavailable" from the model proxy; each retry succeeded. #39's work survived on its branch and a fresh agent continued it.

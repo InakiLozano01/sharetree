@@ -14,4 +14,5 @@ A dated record of decisions, findings and friction from agent sessions. Pages de
 - [dev-host](dev-host.md): the VPS toolchain and how reflink tests run there.
 
 ## Runs
+- [retro-implement-spec-36](retro-implement-spec-36.md): environment frictions found in the first wave and what was changed.
 - [implement-spec-36](implement-spec-36.md): the parallel implementation run of spec #36.

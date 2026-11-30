@@ -212,99 +212,18 @@ fn encode(entries: &mut [IndexEntry], fmt: ObjectFormat) -> Result<Vec<u8>> {
             buf.push(0);
         }
     }
-    match fmt {
-        ObjectFormat::Sha1 => {
-            let sum = sha1::Sha1::digest(&buf);
-            buf.extend_from_slice(&sum);
-        }
-        ObjectFormat::Sha256 => {
-            let sum = sha2::Sha256::digest(&buf);
-            buf.extend_from_slice(&sum);
-        }
-    }
+    let sum = checksum(&buf, fmt);
+    buf.extend_from_slice(&sum);
     Ok(buf)
 }
 
-fn write(path: &Path, entries: &mut [IndexEntry], fmt: ObjectFormat) -> Result<()> {
-    let data = encode(entries, fmt)?;
-    let mut lock = path.as_os_str().to_owned();
-    lock.push(".lock");
-    let lock = std::path::PathBuf::from(lock);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock)
-        .with_context(|| format!("create {}", lock.display()))?;
-    let res = (|| -> Result<()> {
-        match fs::symlink_metadata(path) {
-            Ok(_) => bail!("{} already exists", path.display()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("inspect {}", path.display())),
-        }
-        f.write_all(&data).context("write index.lock")
-    })();
-    drop(f);
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&lock);
-        return Err(e);
+fn checksum(body: &[u8], fmt: ObjectFormat) -> Vec<u8> {
+    match fmt {
+        ObjectFormat::Sha1 => sha1::Sha1::digest(body).to_vec(),
+        ObjectFormat::Sha256 => sha2::Sha256::digest(body).to_vec(),
     }
-    if let Err(e) = std::fs::rename(&lock, path) {
-        let _ = std::fs::remove_file(&lock);
-        return Err(e).context("rename index.lock");
-    }
-    Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
-pub fn restat(worktree: &Path, updates: &[(Vec<u8>, Vec<u8>, fs::Metadata)]) -> Result<usize> {
-    let Some(raw) = updates.first().map(|u| u.1.len()) else {
-        return Ok(0);
-    };
-    let Some(fmt) = ObjectFormat::from_raw_len(raw) else {
-        bail!("unsupported object id length {raw}");
-    };
-    let index = git::git_path(worktree, "index")?;
-    let mut lock = index.as_os_str().to_owned();
-    lock.push(".lock");
-    let lock = std::path::PathBuf::from(lock);
-    let mut file = lock_index(&lock)?;
-    let patched = (|| -> Result<usize> {
-        let mut data = fs::read(&index).with_context(|| format!("read {}", index.display()))?;
-        let stats: std::collections::HashMap<&[u8], (&[u8], Stat)> = updates
-            .iter()
-            .filter(|u| u.1.len() == raw)
-            .map(|(path, oid, md)| (path.as_slice(), (oid.as_slice(), Stat::from_metadata(md))))
-            .collect();
-        let Some(patched) = patch_stats(&mut data, raw, &stats) else {
-            bail!("unrecognized index format in {}", index.display());
-        };
-        if patched > 0 {
-            let body = data.len() - raw;
-            let sum = match fmt {
-                ObjectFormat::Sha1 => sha1::Sha1::digest(&data[..body]).to_vec(),
-                ObjectFormat::Sha256 => sha2::Sha256::digest(&data[..body]).to_vec(),
-            };
-            data[body..].copy_from_slice(&sum);
-            file.write_all(&data).context("write index.lock")?;
-        }
-        Ok(patched)
-    })();
-    drop(file);
-    let patched = match patched {
-        Ok(n) if n > 0 => n,
-        other => {
-            let _ = fs::remove_file(&lock);
-            return other;
-        }
-    };
-    if let Err(e) = fs::rename(&lock, &index) {
-        let _ = fs::remove_file(&lock);
-        return Err(e).context("rename index.lock");
-    }
-    Ok(patched)
-}
-
-#[cfg(any(target_os = "macos", test))]
 fn lock_index(lock: &Path) -> Result<fs::File> {
     let mut retries = 0;
     loop {
@@ -316,6 +235,74 @@ fn lock_index(lock: &Path) -> Result<fs::File> {
             opened => return opened.with_context(|| format!("create {}", lock.display())),
         }
     }
+}
+
+fn replace_index(index: &Path, build: impl FnOnce() -> Result<Option<Vec<u8>>>) -> Result<()> {
+    let mut lock = index.as_os_str().to_owned();
+    lock.push(".lock");
+    let lock = std::path::PathBuf::from(lock);
+    let mut file = lock_index(&lock)?;
+    let written = build().and_then(|data| match data {
+        Some(data) => {
+            file.write_all(&data).context("write index.lock")?;
+            Ok(true)
+        }
+        None => Ok(false),
+    });
+    drop(file);
+    if !matches!(written, Ok(true)) {
+        let _ = fs::remove_file(&lock);
+        return written.map(|_| ());
+    }
+    if let Err(e) = fs::rename(&lock, index) {
+        let _ = fs::remove_file(&lock);
+        return Err(e).context("rename index.lock");
+    }
+    Ok(())
+}
+
+fn write(path: &Path, entries: &mut [IndexEntry], fmt: ObjectFormat) -> Result<()> {
+    let data = encode(entries, fmt)?;
+    replace_index(path, || {
+        match fs::symlink_metadata(path) {
+            Ok(_) => bail!("{} already exists", path.display()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("inspect {}", path.display())),
+        }
+        Ok(Some(data))
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub fn restat(worktree: &Path, updates: &[(Vec<u8>, Vec<u8>, fs::Metadata)]) -> Result<usize> {
+    let Some(raw) = updates.first().map(|u| u.1.len()) else {
+        return Ok(0);
+    };
+    let Some(fmt) = ObjectFormat::from_raw_len(raw) else {
+        bail!("unsupported object id length {raw}");
+    };
+    let index = git::git_path(worktree, "index")?;
+    let mut patched = 0;
+    replace_index(&index, || {
+        let mut data = fs::read(&index).with_context(|| format!("read {}", index.display()))?;
+        let stats: std::collections::HashMap<&[u8], (&[u8], Stat)> = updates
+            .iter()
+            .filter(|u| u.1.len() == raw)
+            .map(|(path, oid, md)| (path.as_slice(), (oid.as_slice(), Stat::from_metadata(md))))
+            .collect();
+        let Some(count) = patch_stats(&mut data, raw, &stats) else {
+            bail!("unrecognized index format in {}", index.display());
+        };
+        patched = count;
+        if count == 0 {
+            return Ok(None);
+        }
+        let body = data.len() - raw;
+        let sum = checksum(&data[..body], fmt);
+        data[body..].copy_from_slice(&sum);
+        Ok(Some(data))
+    })?;
+    Ok(patched)
 }
 
 #[cfg(any(target_os = "macos", test))]

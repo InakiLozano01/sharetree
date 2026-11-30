@@ -91,6 +91,7 @@ sharetree setup volume|devdrive|status|mount|teardown|auto ...
 |---|---|
 | `--from <wt>` | Clone from this worktree. By default sharetree picks the best of: the current worktree, the main one, and the most recently used others. |
 | `--warm` | Also reflink ignored build caches from the donor. See below. |
+| (`.worktreeinclude`) | Not an option: a file in the donor lists ignored paths every new worktree receives. See [`.worktreeinclude`](#worktreeinclude-ignored-files-every-worktree-needs). |
 | `--min-size N` | Reflink only files of at least N bytes. Default 2049; see "How it works". |
 | `--sparse <dir>` | Create a cone-mode sparse worktree holding only `<dir>` (repeat the option for more). The files inside the cone are still reflinked from the donor. Not with `--no-checkout`, `--orphan` or `--overlay`. |
 | `--no-cow` | Just run `git worktree add`. |
@@ -160,6 +161,39 @@ can try up to four donor copies. `--all` takes no worktree argument or
 count candidates before anything is compared or changed. On Linux, reported
 shared bytes describe file ranges. See [space accounting](#why-du-lies-and-how-to-measure)
 for physical savings.
+
+### `.worktreeinclude`: ignored files every worktree needs
+
+List ignored files such as `.env` in a `.worktreeinclude` file at the root of
+the donor (the worktree you run `add` in, or `--from`), in `.gitignore`
+syntax. Claude Code, Conductor, Codex and Cline read the same file.
+
+```
+.env*
+config/local.json
+node_modules/
+```
+
+`add` places each entry that is both listed and ignored. Tracked files and
+listed files that git does not ignore are left alone. Unlike `--warm`, this
+list may place `.env*` files: naming one is your choice.
+
+- **Cloned where possible, copied otherwise.** On ext4 or tmpfs every entry is
+  copied. One notice reports how many entries were copied and how many bytes.
+  Files under `--min-size` bytes are always copied.
+- **Phases:** checkout, include, `--warm`, then the `post-checkout` hook, so a
+  hook that runs `npm ci` or a build finds `.env` and the caches in place.
+- **Never overwritten.** An existing destination is kept and named in a notice.
+- **Entries appear complete.** Each is staged as `.<name>.sharetree-include`
+  and renamed into place when finished.
+- **Skipped, with a notice:** entries that hold a nested repository or another
+  worktree, and entries whose parent directory is not in the new worktree
+  (for example outside a sparse checkout).
+- **Kept:** modes, modification times and extended attributes (`user.*` on
+  Linux). Symlinks are copied as they are.
+- **A failure prints one warning and keeps the worktree.**
+
+Unix only. Without a `.worktreeinclude`, `add` behaves as before.
 
 ### `--warm`: ignored build caches
 

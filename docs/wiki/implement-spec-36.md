@@ -6,3 +6,5 @@ On 2026-11-30 Iñaki asked for spec #36 to be implemented in parallel (implement
 - Initial frontier: #37, #40, #42, #43, #44.
 - 2026-11-30: one sonnet implementer per frontier ticket (#37, #40, #42 at high effort; #43, #44 at xhigh), each in a `sharetree add` worktree under `/home/ubuntu/vps/sharetree-wt/<N>` on branch `impl/<N>`, from `d3c98c0`. Shared brief kept outside the repo at `/tmp/claude-1001/sharetree-notes/implementer-brief.md`. macOS and Windows tickets verify through a throwaway draft PR into the integration branch, because CI runs only on `pull_request`.
 - 2026-11-30: worktrees created with `sharetree add` on ext4 fell back to git (no reflinks on that disk).
+- 2026-11-30: #42 merged at `419a63d`; #37 merged at `6be1068`, with follow-up `db21fdb` making the sparse git path also delete its `-b` branch on rollback. Draft PR [#52](https://github.com/InakiLozano01/sharetree/pull/52) opened for the integration branch.
+- 2026-11-30: comment-lint flagged three comments from #42 (`src/add.rs`, `tests/sparse.rs`) at `32b3d49`; left for the final review fix round.

@@ -10,3 +10,4 @@ On 2026-11-30 Iñaki asked for spec #36 to be implemented in parallel (implement
 - 2026-11-30: comment-lint flagged three comments from #42 (`src/add.rs`, `tests/sparse.rs`) at `32b3d49`; left for the final review fix round.
 - 2026-11-30: #44 (macOS reshare) merged at `0c52593`; its CI on macos-latest ran the reshare tests on APFS (run 46427615290). The implementer found that `cargo clippy --target aarch64-apple-darwin` works from the Linux host and caught a bug before CI; the brief now tells macOS tickets to run it.
 - 2026-11-30: implementers commit with their own model's trailer (Sonnet 5.5) instead of the brief's Opus 5.5 line; left as is.
+- 2026-11-30: #40 (include list) merged at `9eb4bb5`. Its implementer folded #42's sparse fallback and the include fallback into one staged git flow, and chose the include donor as `--from` or the invoking worktree rather than the clone donor (a volume seed holds no ignored files). Dispatched #41, #46, #48 from `9eb4bb5`.

@@ -19,6 +19,8 @@ mod util;
 mod volume;
 mod winclone;
 
+#[cfg(unix)]
+mod include;
 #[cfg(any(unix, windows))]
 mod reflink;
 #[cfg(unix)]

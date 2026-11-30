@@ -22,6 +22,8 @@ add      Create a worktree like `git worktree add`, reflinking every tracked fil
          donor worktree already holds. Every clone is hashed against the target blob
          before git is told it is up to date; git writes everything else. Falls back
          to plain `git worktree add` when the filesystem cannot reflink.
+         Unix: ignored files listed in the donor's .worktreeinclude (gitignore syntax,
+         .env* allowed) are cloned or copied in before post-checkout.
          --from <wt>   donor worktree (default: best of current, main, recent ones)
          --warm        also reflink ignored build caches (policy: .sharetree.toml)
          --min-size N  only reflink files of at least N bytes (default 2049)

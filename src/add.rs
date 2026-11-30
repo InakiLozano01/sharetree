@@ -7,6 +7,8 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::backend::{self, Decision, Hint};
 use crate::config::{Config, Volume};
+#[cfg(unix)]
+use crate::include;
 use crate::util::Trace;
 use crate::{git, util, volume};
 
@@ -688,6 +690,34 @@ impl Placement {
     }
 }
 
+#[cfg(unix)]
+fn include_donor(a: &AddArgs, cwd: &Path, dest: &Path) -> Option<PathBuf> {
+    if a.internal || a.no_cow || a.no_checkout || a.orphan || git::context_override().is_some() {
+        return None;
+    }
+    let from = a
+        .from
+        .as_ref()
+        .map_or_else(|| cwd.to_path_buf(), |f| cwd.join(f));
+    let top = git::toplevel(&from).ok()?;
+    (util::canon(&top) != util::canon(dest) && top.join(include::LIST_FILE).is_file())
+        .then_some(top)
+}
+
+#[cfg(unix)]
+fn place_includes(a: &AddArgs, donor: &Path, dest: &Path, trace: &Trace) {
+    let t = Instant::now();
+    let mut report = include::Report::default();
+    let result = include::apply(donor, dest, a.min_size, &mut report);
+    trace.phase("include", t);
+    if !a.quiet {
+        report.announce(donor);
+    }
+    if let Err(e) = result {
+        eprintln!("sharetree: warning: the include list was not fully placed: {e:#}");
+    }
+}
+
 fn set_sparse(dest: &Path, dirs: &[OsString]) -> Result<()> {
     let mut args: Vec<&OsStr> = ["sparse-checkout", "set", "--cone", "--"]
         .map(OsStr::new)
@@ -698,7 +728,9 @@ fn set_sparse(dest: &Path, dirs: &[OsString]) -> Result<()> {
 }
 
 /// Plain git has no sparse option on `worktree add`: register, set the cone, then populate.
-fn delegate_sparse(a: &AddArgs, cwd: &Path) -> Result<CheckoutOutcome> {
+fn delegate_staged(a: &AddArgs, cwd: &Path, donor: Option<&Path>) -> Result<CheckoutOutcome> {
+    #[cfg(not(unix))]
+    let _ = donor;
     let dest = cwd.join(a.path.as_ref().expect("checked by caller"));
     let mut args: Vec<OsString> = Vec::new();
     if a.internal {
@@ -720,7 +752,9 @@ fn delegate_sparse(a: &AddArgs, cwd: &Path) -> Result<CheckoutOutcome> {
         Some((name, sha))
     });
     let populated = (|| -> Result<ExitStatus> {
-        set_sparse(&dest, &a.sparse)?;
+        if !a.sparse.is_empty() {
+            set_sparse(&dest, &a.sparse)?;
+        }
         let mut reset = git::cmd(&dest);
         reset.args(["reset", "--hard", "--no-recurse-submodules"]);
         if a.quiet {
@@ -738,6 +772,10 @@ fn delegate_sparse(a: &AddArgs, cwd: &Path) -> Result<CheckoutOutcome> {
                 return Ok(CheckoutOutcome::Delegated(status));
             }
             let head = git::rev_parse_commit(&dest, OsStr::new("HEAD"))?;
+            #[cfg(unix)]
+            if let Some(donor) = donor {
+                place_includes(a, donor, &dest, &Trace::new(a.verbose));
+            }
             let hook = git::run_inherit(
                 &dest,
                 &[
@@ -827,8 +865,15 @@ fn delegate(a: &AddArgs, cwd: &Path, why: &str) -> Result<CheckoutOutcome> {
     if !a.quiet {
         eprintln!("sharetree: {why}; running plain `git worktree add`");
     }
-    if !a.sparse.is_empty() {
-        return delegate_sparse(a, cwd);
+    #[cfg(unix)]
+    let donor = a
+        .path
+        .as_ref()
+        .and_then(|path| include_donor(a, cwd, &cwd.join(path)));
+    #[cfg(not(unix))]
+    let donor: Option<PathBuf> = None;
+    if !a.sparse.is_empty() || donor.is_some() {
+        return delegate_staged(a, cwd, donor.as_deref());
     }
     let mut args: Vec<OsString> = Vec::new();
     if a.internal {
@@ -1180,56 +1225,71 @@ mod engine {
             }
         };
 
-        let zero = "0".repeat(target.len());
-        let hook_code = if a.internal {
-            0
-        } else {
-            let h = git::run_inherit(
-                dest,
-                &[
-                    "hook",
-                    "run",
-                    "--ignore-missing",
-                    "post-checkout",
-                    "--",
-                    &zero,
-                    &target,
-                    "1",
-                ],
-            )?;
-            if h.success() {
-                0
-            } else {
-                h.code().unwrap_or(1)
-            }
-        };
-
         if !a.quiet {
             summary(dest, &report);
         }
-        trace.total();
 
-        if a.warm {
-            match &report.donor {
-                Some(donor) if report.verified > 0 || report.planned == 0 => {
-                    #[cfg(unix)]
-                    if let Err(err) = crate::warm::run(donor, dest, &wts, a.quiet, trace) {
-                        if hook_code == 0 {
-                            return Err(err);
-                        }
-                        eprintln!("sharetree: warning: --warm failed: {err:#}");
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = (donor, &wts);
-                        eprintln!("sharetree: --warm is not available on this platform");
-                    }
+        #[cfg(unix)]
+        if let Some(donor) = super::include_donor(a, cwd, dest) {
+            super::place_includes(a, &donor, dest, trace);
+        }
+
+        let warm_failure = match &report.donor {
+            _ if !a.warm => None,
+            Some(donor) if report.verified > 0 || report.planned == 0 => {
+                #[cfg(unix)]
+                {
+                    crate::warm::run(donor, dest, &wts, a.quiet, trace).err()
                 }
-                _ => eprintln!("sharetree: --warm skipped: no donor worktree we could reflink from (caches are never byte-copied)"),
+                #[cfg(not(unix))]
+                {
+                    let _ = (donor, &wts);
+                    eprintln!("sharetree: --warm is not available on this platform");
+                    None
+                }
             }
+            _ => {
+                eprintln!("sharetree: --warm skipped: no donor worktree we could reflink from (caches are never byte-copied)");
+                None
+            }
+        };
+
+        let hook_code = if a.internal {
+            0
+        } else {
+            post_checkout(dest, &target)?
+        };
+        trace.total();
+        if let Some(err) = warm_failure {
+            if hook_code == 0 {
+                return Err(err);
+            }
+            eprintln!("sharetree: warning: --warm failed: {err:#}");
         }
         let _ = lifecycle.advance(Lifecycle::Completed)?;
         Ok(CheckoutOutcome::Populated(hook_code))
+    }
+
+    fn post_checkout(dest: &Path, target: &str) -> Result<i32> {
+        let zero = "0".repeat(target.len());
+        let h = git::run_inherit(
+            dest,
+            &[
+                "hook",
+                "run",
+                "--ignore-missing",
+                "post-checkout",
+                "--",
+                &zero,
+                target,
+                "1",
+            ],
+        )?;
+        Ok(if h.success() {
+            0
+        } else {
+            h.code().unwrap_or(1)
+        })
     }
 
     fn rollback_registration(cwd: &Path, dest: &Path, created: Option<&(String, String)>) {

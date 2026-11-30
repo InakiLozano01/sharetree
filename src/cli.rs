@@ -18,7 +18,7 @@ usage:
   sharetree include [--from <worktree>] [--min-size <bytes>] <worktree>
   sharetree doctor [<path>]
   sharetree mount [--unmount] (--all | <worktree>...)
-  sharetree setup volume|devdrive|status|mount|teardown|auto ...   (`sharetree setup help`)
+  sharetree setup volume|devdrive|status|mount|teardown|auto|git-hook ...   (`sharetree setup help`)
 
 add      Create a worktree like `git worktree add`, reflinking every tracked file a
          donor worktree already holds. Every clone is hashed against the target blob
@@ -60,6 +60,10 @@ mount    Remount overlay worktrees after a reboot (the login unit runs --all).
 setup    One-time copy-on-write volume for filesystems without reflinks:
          `setup volume` (Linux: sparse Btrfs/XFS image via udisks, no root on a
          desktop), `setup devdrive` (Windows: ReFS Dev Drive VHDX, admin once).
+         `setup git-hook` (Unix) installs a per-repository post-checkout hook that
+         runs `include` and `reshare` for worktrees made by plain `git worktree add`
+         (in the background on Linux, in the foreground on macOS); `--uninstall`
+         restores the hook that was there.
 
 Environment: SHARETREE_TRACE=1 prints per-phase timings (same as -v);
 SHARETREE_NO_ADVICE=1 silences the dependency hint after `add`;

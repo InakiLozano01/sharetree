@@ -81,7 +81,7 @@ sharetree du [--all] [--raw] [<path>...]
 sharetree reshare [<worktree> | --all] [--from <worktree>] [--dry-run] [--min-size <bytes>]
 sharetree doctor [<path>]
 sharetree mount [--unmount] (--all | <worktree>...)
-sharetree setup volume|devdrive|status|mount|teardown|auto ...
+sharetree setup volume|devdrive|status|mount|teardown|auto|git-hook ...
 ```
 
 **`add`** takes every `git worktree add` option (`-b`, `-B`, `--detach`,
@@ -211,6 +211,43 @@ sharetree include --from ~/src/repo .      # from anywhere in the same repositor
 ```
 
 Claude Code worktrees: see [integrations/claude-code](integrations/claude-code/README.md).
+
+### `sharetree setup git-hook`: agents with no worktree hook
+
+VS Code, Copilot CLI, Gemini CLI, Junie, Amp, Cline and Codex CLI create
+worktrees with plain `git worktree add` and offer no hook of their own. Run
+this once in the repository (Linux and macOS):
+
+```
+sharetree setup git-hook             # install
+sharetree setup git-hook --uninstall # remove it and restore the previous hook
+```
+
+It installs a `post-checkout` hook in the repository's hooks directory
+(`core.hooksPath` is respected, and no global setting is touched). The hook
+acts only when git reports the null object ID as the previous ref and the
+checkout is a linked worktree, which is what a new worktree looks like.
+`git switch` and `git checkout` do nothing extra. For a new worktree it runs
+`sharetree include .`, then `sharetree reshare .`: in the background on Linux,
+so the tool that made the worktree is not blocked and the reshare output is
+discarded, and in the foreground on macOS, so the swap finishes before anyone
+writes there.
+
+- **Chains to your hook.** An existing `post-checkout` is renamed to
+  `post-checkout.sharetree-orig` and run last with its arguments; its exit
+  status is the hook's exit status. `--uninstall` renames it back, byte for
+  byte.
+- **Idempotent.** A second install changes nothing. A `post-checkout` that
+  sharetree did not write is never overwritten or removed.
+- **Not for tools that reinstall hooks.** husky and similar tools rewrite
+  their hooks directory and drop this hook; run install again after them. A
+  relative `core.hooksPath` is resolved by git inside each worktree, so use an
+  untracked or absolute directory.
+- **Only new worktrees.** Worktrees that already exist keep their files. Run
+  `sharetree include <path>` and `sharetree reshare <path>` for those.
+
+Agents that run a setup script after their own `git worktree add` (Codex app,
+Cursor, Conductor and others) can run the same two commands from that script.
 
 ### `--warm`: ignored build caches
 

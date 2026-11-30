@@ -57,42 +57,54 @@ fn parse(args: &[OsString]) -> Result<ReshareArgs> {
 
 pub fn run(args: &[OsString]) -> Result<i32> {
     let a = parse(args)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         imp::run(a)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = a;
-        bail!(
-            "reshare needs FIDEDUPERANGE and is Linux-only for now (macOS has no in-place dedupe)"
-        )
+        bail!("reshare is available on Linux (FIDEDUPERANGE) and macOS (swapping in a verified clone)")
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod imp {
+    #[cfg(target_os = "linux")]
     use std::cell::OnceCell;
     use std::collections::hash_map::Entry;
     use std::collections::HashMap;
+    #[cfg(target_os = "linux")]
     use std::fs::{File, OpenOptions};
+    #[cfg(target_os = "linux")]
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
+    #[cfg(target_os = "macos")]
+    use std::sync::Mutex;
 
     use anyhow::{bail, Result};
 
     use super::ReshareArgs;
+    #[cfg(target_os = "macos")]
+    use crate::git::ObjectFormat;
     use crate::git::{self, MODE_EXEC, MODE_REGULAR};
+    #[cfg(target_os = "linux")]
     use crate::linux::{self, DedupeOutcome};
+    #[cfg(target_os = "macos")]
+    use crate::swap::{self, Swap};
     use crate::util::{self, bytes_to_path, human};
 
     struct Pair {
         sources: Vec<Arc<Path>>,
         dst: PathBuf,
         len: u64,
+        #[cfg(target_os = "macos")]
+        oid: String,
     }
 
     struct BlobCopies {
@@ -153,6 +165,7 @@ mod imp {
             .collect())
     }
 
+    #[cfg(target_os = "linux")]
     fn open_ro(p: &Path) -> std::io::Result<File> {
         OpenOptions::new()
             .read(true)
@@ -160,6 +173,7 @@ mod imp {
             .open(p)
     }
 
+    #[cfg(target_os = "linux")]
     #[repr(C)]
     struct BtrfsFsInfo {
         max_id: u64,
@@ -168,12 +182,15 @@ mod imp {
         rest: [u8; 992],
     }
 
+    #[cfg(target_os = "linux")]
     const BTRFS_IOC_FS_INFO: libc::Ioctl = libc::_IOR::<BtrfsFsInfo>(0x94, 31);
+    #[cfg(target_os = "linux")]
     const _: () = {
         assert!(std::mem::size_of::<BtrfsFsInfo>() == 1024);
         assert!(std::mem::offset_of!(BtrfsFsInfo, fsid) == 16);
     };
 
+    #[cfg(target_os = "linux")]
     fn btrfs_fsid(file: &File) -> Option<[u8; 16]> {
         let fd = file.as_raw_fd();
         let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
@@ -186,6 +203,7 @@ mod imp {
         (unsafe { libc::ioctl(fd, BTRFS_IOC_FS_INFO, &mut info) } == 0).then_some(info.fsid)
     }
 
+    #[cfg(target_os = "linux")]
     fn same_filesystem(
         first_dev: u64,
         second_dev: u64,
@@ -195,6 +213,12 @@ mod imp {
         first_dev == second_dev || first_fsid().is_some_and(|id| second_fsid() == Some(id))
     }
 
+    #[cfg(target_os = "macos")]
+    fn filesystem_matcher(_root: &Path, root_dev: u64) -> impl Fn(&Path, u64) -> bool {
+        move |_, dev| dev == root_dev
+    }
+
+    #[cfg(target_os = "linux")]
     fn filesystem_matcher(root: &Path, root_dev: u64) -> impl Fn(&Path, u64) -> bool + '_ {
         let root_fsid = OnceCell::new();
         let fsid_at = |path: &Path| {
@@ -216,6 +240,7 @@ mod imp {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn same_extents(a: &File, b: &File) -> bool {
         match (linux::extents(a, false), linux::extents(b, false)) {
             (Ok(x), Ok(y)) => {
@@ -288,6 +313,8 @@ mod imp {
                     sources: src.clone(),
                     dst,
                     len,
+                    #[cfg(target_os = "macos")]
+                    oid,
                 })
             })
             .collect();
@@ -379,7 +406,8 @@ mod imp {
         }
 
         let mut work = Vec::new();
-        for ((_, len), copies) in blobs {
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+        for ((oid, len), copies) in blobs {
             if copies.has_peer {
                 let first: Arc<Path> = copies.src.into();
                 let mut recent: Vec<Arc<Path>> = Vec::new();
@@ -390,13 +418,155 @@ mod imp {
                         recent.remove(0);
                     }
                     recent.push(dst.clone().into());
-                    work.push(Pair { sources, dst, len });
+                    work.push(Pair {
+                        sources,
+                        dst,
+                        len,
+                        #[cfg(target_os = "macos")]
+                        oid: oid.clone(),
+                    });
                 }
             }
         }
         Ok((work, format!("across {checkouts} worktree(s)")))
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn run(a: ReshareArgs) -> Result<i32> {
+        let trace = util::Trace::new(a.verbose);
+        let cwd = std::env::current_dir()?;
+        let (work, scope) = if a.all {
+            plan_all(&cwd, a.min_size, &trace)?
+        } else {
+            plan_target(&cwd, &a)?
+        };
+        trace.note(format!("{} candidate files with a donor copy", work.len()));
+
+        let next = AtomicUsize::new(0);
+        let files = AtomicUsize::new(0);
+        let bytes = AtomicU64::new(0);
+        let already = AtomicUsize::new(0);
+        let differ = AtomicUsize::new(0);
+        let failed = AtomicUsize::new(0);
+        let swapped = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..util::workers(work.len()) {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(Pair {
+                        sources,
+                        dst,
+                        len,
+                        oid,
+                    }) = work.get(i)
+                    else {
+                        break;
+                    };
+                    let Some((want, fmt)) = crate::index::hex_to_raw(oid).and_then(|raw| {
+                        let fmt = ObjectFormat::from_raw_len(raw.len())?;
+                        Some((raw, fmt))
+                    }) else {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    let mut saw_difference = false;
+                    let mut settled = false;
+                    for src in sources {
+                        match swap::swap_in(src, dst, *len, &want, fmt, a.dry_run) {
+                            Swap::Shared(stat) => {
+                                files.fetch_add(1, Ordering::Relaxed);
+                                bytes.fetch_add(*len, Ordering::Relaxed);
+                                if let Some(stat) = stat {
+                                    swapped.lock().expect("lock").push((
+                                        dst.clone(),
+                                        want.clone(),
+                                        stat,
+                                    ));
+                                }
+                                settled = true;
+                            }
+                            Swap::Already => {
+                                already.fetch_add(1, Ordering::Relaxed);
+                                settled = true;
+                            }
+                            Swap::TargetChanged => {
+                                differ.fetch_add(1, Ordering::Relaxed);
+                                settled = true;
+                            }
+                            Swap::Stranded(kept) => {
+                                eprintln!(
+                                    "sharetree: {}: changed while it was being replaced; the changed file is kept as {}",
+                                    dst.display(),
+                                    kept.display()
+                                );
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                settled = true;
+                            }
+                            Swap::DonorDiffers => saw_difference = true,
+                            Swap::Failed(e) => {
+                                if a.verbose {
+                                    eprintln!("sharetree: {}: {e}", dst.display());
+                                }
+                            }
+                        }
+                        if settled {
+                            break;
+                        }
+                    }
+                    if !settled {
+                        let counter = if saw_difference { &differ } else { &failed };
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+
+        let mut roots: HashMap<PathBuf, Vec<_>> = HashMap::new();
+        for (dst, want, stat) in swapped.into_inner().expect("lock") {
+            let Some(root) = dst
+                .ancestors()
+                .skip(1)
+                .find(|dir| dir.join(".git").exists())
+            else {
+                continue;
+            };
+            let Ok(rel) = dst.strip_prefix(root) else {
+                continue;
+            };
+            let rel = util::path_to_bytes(rel);
+            roots
+                .entry(root.to_path_buf())
+                .or_default()
+                .push((rel, want, stat));
+        }
+        let mut recorded = 0;
+        for (root, updates) in &roots {
+            match crate::index::restat(root, updates) {
+                Ok(n) => recorded += n,
+                Err(e) => eprintln!(
+                    "sharetree: {}: the index was not updated: {e:#}",
+                    root.display()
+                ),
+            }
+        }
+
+        let files = files.load(Ordering::Relaxed);
+        let bytes = human(bytes.load(Ordering::Relaxed));
+        let already = already.load(Ordering::Relaxed);
+        let skipped = failed.load(Ordering::Relaxed);
+        if a.dry_run {
+            eprintln!("sharetree: dry run found {files} candidate files ({bytes}) {scope}; {already} already shared, {skipped} skipped");
+        } else {
+            let differ = differ.load(Ordering::Relaxed);
+            eprintln!("sharetree: shared {files} files ({bytes}) {scope}; {already} already shared, {differ} differ, {skipped} skipped");
+            if recorded < files {
+                eprintln!("sharetree: note: the index could not record {} files; the next `git status` re-hashes them once", files - recorded);
+            }
+        }
+        Ok(0)
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn run(a: ReshareArgs) -> Result<i32> {
         let trace = util::Trace::new(a.verbose);
         let cwd = std::env::current_dir()?;

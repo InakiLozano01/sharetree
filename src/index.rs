@@ -255,7 +255,145 @@ fn write(path: &Path, entries: &mut [IndexEntry], fmt: ObjectFormat) -> Result<(
     Ok(())
 }
 
-fn hex_to_raw(hex: &str) -> Option<Vec<u8>> {
+#[cfg(any(target_os = "macos", test))]
+pub fn restat(worktree: &Path, updates: &[(Vec<u8>, Vec<u8>, fs::Metadata)]) -> Result<usize> {
+    let Some(raw) = updates.first().map(|u| u.1.len()) else {
+        return Ok(0);
+    };
+    let Some(fmt) = ObjectFormat::from_raw_len(raw) else {
+        bail!("unsupported object id length {raw}");
+    };
+    let index = git::git_path(worktree, "index")?;
+    let mut lock = index.as_os_str().to_owned();
+    lock.push(".lock");
+    let lock = std::path::PathBuf::from(lock);
+    let mut file = lock_index(&lock)?;
+    let patched = (|| -> Result<usize> {
+        let mut data = fs::read(&index).with_context(|| format!("read {}", index.display()))?;
+        let stats: std::collections::HashMap<&[u8], (&[u8], Stat)> = updates
+            .iter()
+            .filter(|u| u.1.len() == raw)
+            .map(|(path, oid, md)| (path.as_slice(), (oid.as_slice(), Stat::from_metadata(md))))
+            .collect();
+        let Some(patched) = patch_stats(&mut data, raw, &stats) else {
+            bail!("unrecognized index format in {}", index.display());
+        };
+        if patched > 0 {
+            let body = data.len() - raw;
+            let sum = match fmt {
+                ObjectFormat::Sha1 => sha1::Sha1::digest(&data[..body]).to_vec(),
+                ObjectFormat::Sha256 => sha2::Sha256::digest(&data[..body]).to_vec(),
+            };
+            data[body..].copy_from_slice(&sum);
+            file.write_all(&data).context("write index.lock")?;
+        }
+        Ok(patched)
+    })();
+    drop(file);
+    let patched = match patched {
+        Ok(n) if n > 0 => n,
+        other => {
+            let _ = fs::remove_file(&lock);
+            return other;
+        }
+    };
+    if let Err(e) = fs::rename(&lock, &index) {
+        let _ = fs::remove_file(&lock);
+        return Err(e).context("rename index.lock");
+    }
+    Ok(patched)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn lock_index(lock: &Path) -> Result<fs::File> {
+    let mut retries = 0;
+    loop {
+        match OpenOptions::new().write(true).create_new(true).open(lock) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && retries < 10 => {
+                retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            opened => return opened.with_context(|| format!("create {}", lock.display())),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn patch_stats(
+    data: &mut [u8],
+    raw: usize,
+    updates: &std::collections::HashMap<&[u8], (&[u8], Stat)>,
+) -> Option<usize> {
+    let be32 = |at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
+    };
+    let (version, count) = (be32(4)?, be32(8)?);
+    if data.get(..4)? != b"DIRC" || !(2..=4).contains(&version) {
+        return None;
+    }
+    let (mut at, mut path, mut patched) = (12, Vec::new(), 0);
+    for _ in 0..count {
+        let start = at;
+        let oid = start + 40;
+        let flags = u16::from_be_bytes(data.get(oid + raw..oid + raw + 2)?.try_into().ok()?);
+        let mut name = oid + raw + 2;
+        if version > 2 && flags & 0x4000 != 0 {
+            name += 2;
+        }
+        if version == 4 {
+            let (strip, used) = offset_varint(data.get(name..)?)?;
+            name += used;
+            let len = data.get(name..)?.iter().position(|&b| b == 0)?;
+            path.truncate(path.len().checked_sub(strip)?);
+            path.extend_from_slice(&data[name..name + len]);
+            at = name + len + 1;
+        } else {
+            let len = match usize::from(flags & 0xfff) {
+                0xfff => data.get(name..)?.iter().position(|&b| b == 0)?,
+                len => len,
+            };
+            path.clear();
+            path.extend_from_slice(data.get(name..name + len)?);
+            at = start + ((name - start + len + 8) & !7);
+        }
+        let Some((want, s)) = updates.get(path.as_slice()) else {
+            continue;
+        };
+        if flags & 0x3000 != 0 || data.get(oid..oid + raw)? != *want {
+            continue;
+        }
+        for (offset, value) in [
+            (0, s.ctime_s),
+            (4, s.ctime_ns),
+            (8, s.mtime_s),
+            (12, s.mtime_ns),
+            (16, s.dev),
+            (20, s.ino),
+            (28, s.uid),
+            (32, s.gid),
+            (36, s.size),
+        ] {
+            data.get_mut(start + offset..start + offset + 4)?
+                .copy_from_slice(&value.to_be_bytes());
+        }
+        patched += 1;
+    }
+    Some(patched)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn offset_varint(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut byte = *bytes.first()?;
+    let (mut value, mut used) = (usize::from(byte & 0x7f), 1);
+    while byte & 0x80 != 0 {
+        byte = *bytes.get(used)?;
+        used += 1;
+        value = ((value + 1) << 7) | usize::from(byte & 0x7f);
+    }
+    Some((value, used))
+}
+
+pub(crate) fn hex_to_raw(hex: &str) -> Option<Vec<u8>> {
     let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
     if !remainder.is_empty() {
         return None;
@@ -315,6 +453,130 @@ mod tests {
         assert_eq!(hex_to_raw("0"), None);
         assert_eq!(hex_to_raw("00é1"), None);
         assert_eq!(hex_to_raw("0€"), None);
+    }
+
+    #[cfg(unix)]
+    fn replace_file(root: &Path, rel: &str, data: &[u8]) {
+        let tmp = root.join("replacement.tmp");
+        fs::write(&tmp, data).unwrap();
+        fs::rename(tmp, root.join(rel)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn stale(root: &Path) -> Vec<String> {
+        let out = git::output(root, &["diff-files", "--name-only"]).unwrap();
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restat_records_only_the_replaced_files_it_was_told_about() {
+        for (version, object_format) in [("2", "sha1"), ("4", "sha1"), ("2", "sha256")] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            git::output(
+                root,
+                &["init", "-q", &format!("--object-format={object_format}")],
+            )
+            .unwrap();
+            let files = [
+                ("a.txt", "first\n"),
+                ("sub/b.txt", "second\n"),
+                ("sub/c.txt", "third\n"),
+                ("ext.txt", "extended flags\n"),
+            ];
+            fs::create_dir(root.join("sub")).unwrap();
+            for (name, data) in files {
+                fs::write(root.join(name), data).unwrap();
+            }
+            git::output(root, &["add", "-A"]).unwrap();
+            git::output(root, &["update-index", "--skip-worktree", "ext.txt"]).unwrap();
+            git::output(root, &["update-index", "--index-version", version]).unwrap();
+            git::output(
+                root,
+                &[
+                    "update-index",
+                    "--untracked-cache",
+                    "--force-untracked-cache",
+                ],
+            )
+            .unwrap();
+            git::output(root, &["status", "--porcelain"]).unwrap();
+            let staged = git::output(root, &["ls-files", "-s", "-z"]).unwrap();
+
+            for (name, data) in files {
+                replace_file(root, name, data.as_bytes());
+            }
+            assert_eq!(stale(root), ["a.txt", "sub/b.txt", "sub/c.txt"]);
+
+            let oid = |name: &str| {
+                let hex = git::output_str(root, &["rev-parse", &format!(":{name}")]).unwrap();
+                hex_to_raw(&hex).unwrap()
+            };
+            let update = |name: &str, oid: Vec<u8>| {
+                (
+                    name.as_bytes().to_vec(),
+                    oid,
+                    fs::symlink_metadata(root.join(name)).unwrap(),
+                )
+            };
+            fs::write(root.join("not-tracked"), "untracked\n").unwrap();
+            let mut other = oid("sub/c.txt");
+            other[0] ^= 1;
+            let updates = [
+                update("a.txt", oid("a.txt")),
+                update("ext.txt", oid("ext.txt")),
+                update("sub/b.txt", oid("sub/b.txt")),
+                update("sub/c.txt", other),
+                update("not-tracked", oid("a.txt")),
+            ];
+            assert_eq!(
+                restat(root, &updates).unwrap(),
+                3,
+                "{version} {object_format}"
+            );
+
+            assert_eq!(stale(root), ["sub/c.txt"], "{version} {object_format}");
+            let debug = git::output_str(root, &["ls-files", "--debug", "ext.txt"]).unwrap();
+            let ino = std::os::unix::fs::MetadataExt::ino(&updates[1].2);
+            assert!(debug.contains(&format!("ino: {ino}")), "{debug}");
+            assert_eq!(
+                git::output(root, &["ls-files", "-s", "-z"]).unwrap(),
+                staged
+            );
+            assert!(!git::git_path(root, "index.lock").unwrap().exists());
+            git::output(root, &["fsck", "--no-dangling"]).unwrap();
+            git::output(root, &["status", "--porcelain"]).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restat_leaves_the_index_alone_while_another_process_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git::output(root, &["init", "-q"]).unwrap();
+        fs::write(root.join("a.txt"), "first\n").unwrap();
+        git::output(root, &["add", "-A"]).unwrap();
+        replace_file(root, "a.txt", b"first\n");
+        let index = git::git_path(root, "index").unwrap();
+        let before = fs::read(&index).unwrap();
+        let lock = git::git_path(root, "index.lock").unwrap();
+        fs::write(&lock, b"held by git").unwrap();
+        let oid = git::output_str(root, &["rev-parse", ":a.txt"]).unwrap();
+
+        let updates = [(
+            b"a.txt".to_vec(),
+            hex_to_raw(&oid).unwrap(),
+            fs::symlink_metadata(root.join("a.txt")).unwrap(),
+        )];
+        assert!(restat(root, &updates).is_err());
+        assert_eq!(fs::read(&index).unwrap(), before);
+        assert_eq!(fs::read(&lock).unwrap(), b"held by git");
     }
 
     #[cfg(any(unix, windows))]

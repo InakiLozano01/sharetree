@@ -96,7 +96,7 @@ pub fn output_with_input<S: AsRef<OsStr>>(dir: &Path, args: &[S], input: &[u8]) 
 }
 
 pub fn run_inherit<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<ExitStatus> {
-    cmd(dir).args(args).status().context("failed to run git")
+    crate::interrupt::status(cmd(dir).args(args)).context("failed to run git")
 }
 
 pub fn succeeds<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> bool {

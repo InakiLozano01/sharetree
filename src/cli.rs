@@ -7,7 +7,8 @@ sharetree: copy-on-write git worktrees
 
 usage:
   sharetree add [<git worktree add options>] [--from <worktree>] [--warm]
-                [--min-size <bytes>] [--no-cow] [--into-volume | --no-volume]
+                [--min-size <bytes>] [--sparse <dir>] [--no-cow]
+                [--into-volume | --no-volume]
                 [--overlay] [--windows-clone] [-v] <path> [<commit-ish>]
   sharetree rm [-f [-f]] [--sync] <worktree>
   sharetree ls [--no-size]
@@ -24,6 +25,8 @@ add      Create a worktree like `git worktree add`, reflinking every tracked fil
          --from <wt>   donor worktree (default: best of current, main, recent ones)
          --warm        also reflink ignored build caches (policy: .sharetree.toml)
          --min-size N  only reflink files of at least N bytes (default 2049)
+         --sparse <dir> cone-mode sparse worktree of <dir> (repeatable); files in the
+                       cone are still reflinked
          --no-cow      just run `git worktree add`
          --into-volume place the worktree in the sharetree volume (Linux loop image,
                        Windows Dev Drive), leaving a symlink at <path>

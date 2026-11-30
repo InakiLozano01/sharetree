@@ -774,7 +774,7 @@ fn post_checkout_hook_gets_stock_arguments() {
 }
 
 #[test]
-fn failed_checkout_removes_locked_worktree_and_keeps_branch() {
+fn failed_checkout_removes_locked_worktree_and_the_branch_it_created() {
     let Some(sb) = Sandbox::reflink() else { return };
     let main = sb.repo("main", &[]);
     write(&main.join(".gitattributes"), b"big.bin filter=broken\n");
@@ -809,10 +809,11 @@ fn failed_checkout_removes_locked_worktree_and_keeps_branch() {
     assert!(!sb.p("cow").exists());
     let worktrees = sb.git(&main, &["worktree", "list", "--porcelain"]);
     assert_eq!(worktrees.matches("worktree ").count(), 1, "{worktrees}");
-    assert_eq!(
-        sb.git(&main, &["rev-parse", "refs/heads/stock"]),
-        sb.git(&main, &["rev-parse", "refs/heads/cow"])
-    );
+    sb.git(&main, &["rev-parse", "--verify", "refs/heads/stock"]);
+    assert!(!sb
+        .git_raw(&main, &["rev-parse", "--verify", "refs/heads/cow"])
+        .status
+        .success());
 }
 
 #[test]

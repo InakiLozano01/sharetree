@@ -123,6 +123,21 @@ SOFTWARE.
 
 
 ------------------------------------------------------------------------------
+dwisiswant0/git-coworktree  (https://github.com/dwisiswant0/git-coworktree, contrib/claude-code, read at commit 0e6c023)
+
+Adapted (Apache License 2.0): the Claude Code hook scripts in
+integrations/claude-code/ (worktree-create.sh, worktree-remove.sh,
+worktree-cleanup.sh), from contrib/claude-code/worktree-create.sh,
+worktree-remove.sh and worktree-cleanup.sh, and the shape of the contract tests
+in tests/claude_code.rs, from contrib/claude-code/adapter_test.go. Changes: the
+scripts call `sharetree add` and `sharetree rm` instead of `git coworktree` and
+`git worktree remove`, drop the settings handling (added separately) and
+reopen a kept `worktree-<name>` branch. The license text is in
+integrations/claude-code/LICENSE-APACHE-2.0.
+
+Copyright 2026 Dwi Siswanto
+
+------------------------------------------------------------------------------
 Test data: tests/data/shattered-1-prefix.bin
 
 The first 320 bytes of shattered-1.pdf from the SHAttered SHA-1 collision

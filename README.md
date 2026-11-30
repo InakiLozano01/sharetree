@@ -195,6 +195,8 @@ list may place `.env*` files: naming one is your choice.
 
 Unix only. Without a `.worktreeinclude`, `add` behaves as before.
 
+Claude Code worktrees: see [integrations/claude-code](integrations/claude-code/README.md).
+
 ### `--warm`: ignored build caches
 
 `--warm` reflinks ignored paths (`node_modules`, `target/`, ...) from the donor,

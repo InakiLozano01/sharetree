@@ -715,6 +715,10 @@ fn delegate_sparse(a: &AddArgs, cwd: &Path) -> Result<CheckoutOutcome> {
     if !status.success() {
         return Ok(CheckoutOutcome::Delegated(status));
     }
+    let created = created_branch(&a.forward).and_then(|name| {
+        let sha = git::rev_parse_commit(cwd, &branch_ref(&name)).ok()?;
+        Some((name, sha))
+    });
     let populated = (|| -> Result<ExitStatus> {
         set_sparse(&dest, &a.sparse)?;
         let mut reset = git::cmd(&dest);
@@ -763,8 +767,59 @@ fn delegate_sparse(a: &AddArgs, cwd: &Path) -> Result<CheckoutOutcome> {
             );
             if let Err(e) = removed {
                 eprintln!("sharetree: warning: could not remove the unfinished worktree: {e:#}");
+            } else if let Some((name, sha)) = &created {
+                delete_created_branch(cwd, name, sha);
             }
             result.map(CheckoutOutcome::Delegated)
+        }
+    }
+}
+
+fn branch_ref(name: &str) -> OsString {
+    format!("refs/heads/{name}").into()
+}
+
+fn created_branch(forward: &[OsString]) -> Option<String> {
+    let mut args = forward.iter();
+    while let Some(arg) = args.next() {
+        let Some(flags) = arg.to_str().and_then(|s| s.strip_prefix('-')) else {
+            continue;
+        };
+        if flags.starts_with('-') {
+            continue;
+        }
+        for (i, flag) in flags.char_indices() {
+            match flag {
+                'B' => return None,
+                'b' => {
+                    let attached = &flags[i + 1..];
+                    return if attached.is_empty() {
+                        args.next()?.to_str().map(String::from)
+                    } else {
+                        Some(attached.to_string())
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Delete a `-b` branch this run created, unless something moved it since.
+fn delete_created_branch(cwd: &Path, name: &str, sha: &str) {
+    let r = branch_ref(name);
+    if git::rev_parse_commit(cwd, &r).is_ok_and(|now| now == sha) {
+        if let Err(e) = git::output(
+            cwd,
+            &[
+                OsStr::new("update-ref"),
+                OsStr::new("-d"),
+                &r,
+                OsStr::new(sha),
+            ],
+        ) {
+            eprintln!("sharetree: warning: could not delete the branch {name}: {e:#}");
         }
     }
 }
@@ -798,7 +853,10 @@ mod engine {
 
     use anyhow::{bail, Context, Result};
 
-    use super::{delegate, AddArgs, CheckoutOutcome, CloneProbe, DEFAULT_MIN_SIZE};
+    use super::{
+        branch_ref, created_branch, delegate, delete_created_branch, AddArgs, CheckoutOutcome,
+        CloneProbe, DEFAULT_MIN_SIZE,
+    };
     use crate::attrs;
     use crate::git::{self, Entry, Tree, MODE_EXEC};
     use crate::index;
@@ -1175,37 +1233,6 @@ mod engine {
         Ok(CheckoutOutcome::Populated(hook_code))
     }
 
-    fn branch_ref(name: &str) -> OsString {
-        format!("refs/heads/{name}").into()
-    }
-
-    fn created_branch(forward: &[OsString]) -> Option<String> {
-        let mut args = forward.iter();
-        while let Some(arg) = args.next() {
-            let Some(flags) = arg.to_str().and_then(|s| s.strip_prefix('-')) else {
-                continue;
-            };
-            if flags.starts_with('-') {
-                continue;
-            }
-            for (i, flag) in flags.char_indices() {
-                match flag {
-                    'B' => return None,
-                    'b' => {
-                        let attached = &flags[i + 1..];
-                        return if attached.is_empty() {
-                            args.next()?.to_str().map(String::from)
-                        } else {
-                            Some(attached.to_string())
-                        };
-                    }
-                    _ => {}
-                }
-            }
-        }
-        None
-    }
-
     fn rollback_registration(cwd: &Path, dest: &Path, created: Option<&(String, String)>) {
         let _lock = register_lock(cwd)
             .inspect_err(|e| {
@@ -1230,20 +1257,7 @@ mod engine {
             return;
         }
         if let Some((name, sha)) = created {
-            let r = branch_ref(name);
-            if git::rev_parse_commit(cwd, &r).is_ok_and(|now| now == *sha) {
-                if let Err(e) = git::output(
-                    cwd,
-                    &[
-                        OsStr::new("update-ref"),
-                        OsStr::new("-d"),
-                        &r,
-                        OsStr::new(sha),
-                    ],
-                ) {
-                    eprintln!("sharetree: warning: could not delete the branch {name}: {e:#}");
-                }
-            }
+            delete_created_branch(cwd, name, sha);
         }
     }
 

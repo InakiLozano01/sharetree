@@ -105,3 +105,19 @@ fn reset_branch_with_capital_b_is_never_deleted() {
     assert!(!sb.p("cow").exists());
     assert!(branch_exists(&sb, &main, "keep"));
 }
+
+#[test]
+fn failed_sparse_add_with_new_branch_deletes_the_branch() {
+    let sb = Sandbox::home();
+    let (main, _) = broken_checkout(&sb);
+    let dest = sb.p("cow").to_string_lossy().into_owned();
+
+    let failed = sb.sharetree(
+        &main,
+        &["add", "--no-cow", "--sparse", ".", "-b", "x", &dest],
+    );
+    assert!(!failed.status.success());
+    assert!(!sb.p("cow").exists());
+    assert_eq!(registrations(&sb, &main), 1);
+    assert!(!branch_exists(&sb, &main, "x"));
+}

@@ -332,3 +332,30 @@ fn a_failing_include_warns_once_and_keeps_the_worktree() {
     let list = sb.git(&main, &["worktree", "list", "--porcelain"]);
     assert_eq!(list.matches("worktree ").count(), 2, "{list}");
 }
+
+#[test]
+fn entries_outside_the_sparse_cone_are_skipped() {
+    let sb = Sandbox::home();
+    let main = include_repo(&sb, "*.local\n");
+    write(&main.join(".gitignore"), b"*.local\n");
+    sb.commit_all(&main, "ignore *.local");
+    write(&main.join("src/b.local"), b"inside\n");
+    write(&main.join("docs/a.local"), b"outside\n");
+
+    let err = sb.sharetree_ok(
+        &main,
+        &[
+            "add",
+            "--sparse",
+            "src",
+            "--detach",
+            &sb.p("cow").to_string_lossy(),
+        ],
+    );
+    assert_eq!(fs::read(sb.p("cow/src/b.local")).unwrap(), b"inside\n");
+    assert!(!sb.p("cow/docs").exists(), "{err}");
+    assert!(
+        err.contains("include: skipped docs/a.local (its parent directory is not in the worktree)"),
+        "{err}"
+    );
+}

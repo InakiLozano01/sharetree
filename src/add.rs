@@ -34,6 +34,7 @@ pub struct AddArgs {
     pub overlay: bool,
     pub windows_clone: bool,
     pub internal: bool,
+    pub sparse: Vec<OsString>,
 }
 
 impl AddArgs {
@@ -121,6 +122,15 @@ pub fn parse(args: &[OsString]) -> Result<AddArgs> {
             Some("--overlay") => a.overlay = true,
             Some("--windows-clone") => a.windows_clone = true,
             Some("--no-volume") => a.no_volume = true,
+            Some("--sparse") => {
+                i += 1;
+                a.sparse.push(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--sparse requires a directory"))?
+                        .clone(),
+                );
+            }
+            Some(s) if s.starts_with("--sparse=") => a.sparse.push(OsString::from(&s[9..])),
             Some("--from") => {
                 i += 1;
                 let p = args
@@ -194,6 +204,9 @@ pub fn run(args: &[OsString]) -> Result<i32> {
     let a = parse(args)?;
     if a.path.is_none() {
         bail!("usage: sharetree add [<options>] <path> [<commit-ish>]");
+    }
+    if !a.sparse.is_empty() && (a.no_checkout || a.orphan || a.overlay) {
+        bail!("--sparse cannot be combined with --no-checkout, --orphan or --overlay");
     }
     let (code, made) = if a.overlay {
         #[cfg(target_os = "linux")]
@@ -705,52 +718,147 @@ fn place_includes(a: &AddArgs, donor: &Path, dest: &Path, trace: &Trace) {
     }
 }
 
-#[cfg(unix)]
-fn add_with_include(a: &AddArgs, cwd: &Path, dest: &Path, donor: &Path) -> Result<CheckoutOutcome> {
-    let trace = Trace::new(a.verbose);
-    let mut args: Vec<OsString> = vec!["worktree".into(), "add".into(), "--no-checkout".into()];
+fn set_sparse(dest: &Path, dirs: &[OsString]) -> Result<()> {
+    let mut args: Vec<&OsStr> = ["sparse-checkout", "set", "--cone", "--"]
+        .map(OsStr::new)
+        .into();
+    args.extend(dirs.iter().map(OsString::as_os_str));
+    git::output(dest, &args).context("setting up the sparse checkout")?;
+    Ok(())
+}
+
+/// Plain git has no sparse option on `worktree add`: register, set the cone, then populate.
+fn delegate_staged(a: &AddArgs, cwd: &Path, donor: Option<&Path>) -> Result<CheckoutOutcome> {
+    #[cfg(not(unix))]
+    let _ = donor;
+    let dest = cwd.join(a.path.as_ref().expect("checked by caller"));
+    let mut args: Vec<OsString> = Vec::new();
+    if a.internal {
+        args.extend(["-c".into(), "core.hooksPath=/dev/null".into()]);
+    }
+    args.extend(["worktree".into(), "add".into(), "--no-checkout".into()]);
     args.extend(a.forward.iter().cloned());
     if a.separator {
         args.push("--".into());
     }
-    args.extend(a.path.clone());
-    args.extend(a.commitish.clone());
+    args.push(dest.as_os_str().to_owned());
+    args.extend(a.commitish.iter().cloned());
     let status = git::run_inherit(cwd, &args)?;
     if !status.success() {
-        return Ok(CheckoutOutcome::Unpopulated(status.code().unwrap_or(1)));
+        return Ok(CheckoutOutcome::Delegated(status));
     }
-    let prepared = (|| -> Result<_> {
-        let mut reset = git::cmd(dest);
+    let created = created_branch(&a.forward).and_then(|name| {
+        let sha = git::rev_parse_commit(cwd, &branch_ref(&name)).ok()?;
+        Some((name, sha))
+    });
+    let populated = (|| -> Result<ExitStatus> {
+        if !a.sparse.is_empty() {
+            set_sparse(&dest, &a.sparse)?;
+        }
+        let mut reset = git::cmd(&dest);
         reset.args(["reset", "--hard", "--no-recurse-submodules"]);
         if a.quiet {
             reset.arg("--quiet");
         }
-        let status = reset
+        reset
             .stdin(std::process::Stdio::null())
             .status()
-            .context("failed to run git reset")?;
-        let target = if status.success() {
-            git::rev_parse_commit(dest, OsStr::new("HEAD"))?
-        } else {
-            String::new()
-        };
-        Ok((status, target))
+            .context("failed to run git reset")
     })();
-    let target = match prepared {
-        Ok((status, target)) if status.success() => target,
-        Ok((status, _)) => {
-            engine::rollback_registration(cwd, dest);
-            return Ok(CheckoutOutcome::Unpopulated(status.code().unwrap_or(1)));
+    match populated {
+        // a failing post-checkout hook keeps the worktree, as in plain git
+        Ok(status) if status.success() => {
+            if a.internal {
+                return Ok(CheckoutOutcome::Delegated(status));
+            }
+            let head = git::rev_parse_commit(&dest, OsStr::new("HEAD"))?;
+            #[cfg(unix)]
+            if let Some(donor) = donor {
+                place_includes(a, donor, &dest, &Trace::new(a.verbose));
+            }
+            let hook = git::run_inherit(
+                &dest,
+                &[
+                    "hook",
+                    "run",
+                    "--ignore-missing",
+                    "post-checkout",
+                    "--",
+                    &"0".repeat(head.len()),
+                    &head,
+                    "1",
+                ],
+            )?;
+            Ok(CheckoutOutcome::Delegated(hook))
         }
-        Err(e) => {
-            engine::rollback_registration(cwd, dest);
-            return Err(e);
+        result => {
+            let removed = git::output(
+                cwd,
+                &[
+                    OsStr::new("worktree"),
+                    OsStr::new("remove"),
+                    OsStr::new("--force"),
+                    OsStr::new("--force"),
+                    OsStr::new("--"),
+                    dest.as_os_str(),
+                ],
+            );
+            if let Err(e) = removed {
+                eprintln!("sharetree: warning: could not remove the unfinished worktree: {e:#}");
+            } else if let Some((name, sha)) = &created {
+                delete_created_branch(cwd, name, sha);
+            }
+            result.map(CheckoutOutcome::Delegated)
         }
-    };
-    place_includes(a, donor, dest, &trace);
-    Ok(CheckoutOutcome::Populated(engine::post_checkout(
-        dest, &target,
-    )?))
+    }
+}
+
+fn branch_ref(name: &str) -> OsString {
+    format!("refs/heads/{name}").into()
+}
+
+fn created_branch(forward: &[OsString]) -> Option<String> {
+    let mut args = forward.iter();
+    while let Some(arg) = args.next() {
+        let Some(flags) = arg.to_str().and_then(|s| s.strip_prefix('-')) else {
+            continue;
+        };
+        if flags.starts_with('-') {
+            continue;
+        }
+        for (i, flag) in flags.char_indices() {
+            match flag {
+                'B' => return None,
+                'b' => {
+                    let attached = &flags[i + 1..];
+                    return if attached.is_empty() {
+                        args.next()?.to_str().map(String::from)
+                    } else {
+                        Some(attached.to_string())
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn delete_created_branch(cwd: &Path, name: &str, sha: &str) {
+    let r = branch_ref(name);
+    if git::rev_parse_commit(cwd, &r).is_ok_and(|now| now == sha) {
+        if let Err(e) = git::output(
+            cwd,
+            &[
+                OsStr::new("update-ref"),
+                OsStr::new("-d"),
+                &r,
+                OsStr::new(sha),
+            ],
+        ) {
+            eprintln!("sharetree: warning: could not delete the branch {name}: {e:#}");
+        }
+    }
 }
 
 fn delegate(a: &AddArgs, cwd: &Path, why: &str) -> Result<CheckoutOutcome> {
@@ -758,11 +866,14 @@ fn delegate(a: &AddArgs, cwd: &Path, why: &str) -> Result<CheckoutOutcome> {
         eprintln!("sharetree: {why}; running plain `git worktree add`");
     }
     #[cfg(unix)]
-    if let Some(path) = &a.path {
-        let dest = cwd.join(path);
-        if let Some(donor) = include_donor(a, cwd, &dest) {
-            return add_with_include(a, cwd, &dest, &donor);
-        }
+    let donor = a
+        .path
+        .as_ref()
+        .and_then(|path| include_donor(a, cwd, &cwd.join(path)));
+    #[cfg(not(unix))]
+    let donor: Option<PathBuf> = None;
+    if !a.sparse.is_empty() || donor.is_some() {
+        return delegate_staged(a, cwd, donor.as_deref());
     }
     let mut args: Vec<OsString> = Vec::new();
     if a.internal {
@@ -786,7 +897,10 @@ mod engine {
 
     use anyhow::{bail, Context, Result};
 
-    use super::{delegate, AddArgs, CheckoutOutcome, CloneProbe, DEFAULT_MIN_SIZE};
+    use super::{
+        branch_ref, created_branch, delegate, delete_created_branch, AddArgs, CheckoutOutcome,
+        CloneProbe, DEFAULT_MIN_SIZE,
+    };
     use crate::attrs;
     use crate::git::{self, Entry, Tree, MODE_EXEC};
     use crate::index;
@@ -1068,9 +1182,16 @@ mod engine {
             return Ok(CheckoutOutcome::Unpopulated(status.code().unwrap_or(1)));
         }
         let mut lifecycle = Lifecycle::Planned.advance(Lifecycle::Registered)?;
+        let created = created_branch(&a.forward).and_then(|name| {
+            let sha = git::rev_parse_commit(cwd, &branch_ref(&name)).ok()?;
+            Some((name, sha))
+        });
         trace.phase("register+scan target", t);
 
         let prepared = (|| -> Result<_> {
+            if !a.sparse.is_empty() {
+                super::set_sparse(dest, &a.sparse)?;
+            }
             let target = git::rev_parse_commit(dest, OsStr::new("HEAD"))?;
             let scanned = match early {
                 Some(Ok(scanned)) if scanned.sha == target => Ok(scanned),
@@ -1094,12 +1215,12 @@ mod engine {
             }
             Ok((status, _, _)) => {
                 let _ = lifecycle.advance(Lifecycle::RolledBack);
-                rollback_registration(cwd, dest);
+                rollback_registration(cwd, dest, created.as_ref());
                 return Ok(CheckoutOutcome::Unpopulated(status.code().unwrap_or(1)));
             }
             Err(e) => {
                 let _ = lifecycle.advance(Lifecycle::RolledBack);
-                rollback_registration(cwd, dest);
+                rollback_registration(cwd, dest, created.as_ref());
                 return Err(e);
             }
         };
@@ -1113,23 +1234,25 @@ mod engine {
             super::place_includes(a, &donor, dest, trace);
         }
 
-        let mut warm_failure = None;
-        if a.warm {
-            match &report.donor {
-                Some(donor) if report.verified > 0 || report.planned == 0 => {
-                    #[cfg(unix)]
-                    if let Err(err) = crate::warm::run(donor, dest, &wts, a.quiet, trace) {
-                        warm_failure = Some(err);
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = (donor, &wts);
-                        eprintln!("sharetree: --warm is not available on this platform");
-                    }
+        let warm_failure = match &report.donor {
+            _ if !a.warm => None,
+            Some(donor) if report.verified > 0 || report.planned == 0 => {
+                #[cfg(unix)]
+                {
+                    crate::warm::run(donor, dest, &wts, a.quiet, trace).err()
                 }
-                _ => eprintln!("sharetree: --warm skipped: no donor worktree we could reflink from (caches are never byte-copied)"),
+                #[cfg(not(unix))]
+                {
+                    let _ = (donor, &wts);
+                    eprintln!("sharetree: --warm is not available on this platform");
+                    None
+                }
             }
-        }
+            _ => {
+                eprintln!("sharetree: --warm skipped: no donor worktree we could reflink from (caches are never byte-copied)");
+                None
+            }
+        };
 
         let hook_code = if a.internal {
             0
@@ -1147,7 +1270,7 @@ mod engine {
         Ok(CheckoutOutcome::Populated(hook_code))
     }
 
-    pub(super) fn post_checkout(dest: &Path, target: &str) -> Result<i32> {
+    fn post_checkout(dest: &Path, target: &str) -> Result<i32> {
         let zero = "0".repeat(target.len());
         let h = git::run_inherit(
             dest,
@@ -1169,7 +1292,7 @@ mod engine {
         })
     }
 
-    pub(super) fn rollback_registration(cwd: &Path, dest: &Path) {
+    fn rollback_registration(cwd: &Path, dest: &Path, created: Option<&(String, String)>) {
         let _lock = register_lock(cwd)
             .inspect_err(|e| {
                 eprintln!(
@@ -1190,6 +1313,10 @@ mod engine {
         );
         if let Err(e) = removed {
             eprintln!("sharetree: warning: could not remove the unfinished worktree: {e:#}");
+            return;
+        }
+        if let Some((name, sha)) = created {
+            delete_created_branch(cwd, name, sha);
         }
     }
 
@@ -1819,6 +1946,14 @@ mod tests {
         assert_eq!(a.commitish, Some("HEAD~1".into()));
         assert!(a.warm && a.verbose);
         assert_eq!(a.from, Some(PathBuf::from("../main")));
+    }
+
+    #[test]
+    fn sparse_directories_are_not_forwarded_to_git() {
+        let a = parse(&os(&["--sparse", "a", "--sparse=b/c", "wt"])).unwrap();
+        assert_eq!(a.sparse, os(&["a", "b/c"]));
+        assert_eq!(a.git_args, os(&["wt"]));
+        assert!(parse(&os(&["wt", "--sparse"])).is_err());
     }
 
     #[test]

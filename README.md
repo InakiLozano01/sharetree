@@ -73,8 +73,8 @@ the checksums in both PKGBUILDs and regenerate `.SRCINFO`.
 
 ```
 sharetree add [<git worktree add options>] [--from <worktree>] [--warm]
-              [--min-size <bytes>] [--no-cow] [--into-volume | --no-volume]
-              [--overlay] [--windows-clone] [-v] <path> [<commit-ish>]
+              [--min-size <bytes>] [--sparse <dir>] [--no-cow]
+              [--into-volume | --no-volume] [--overlay] [--windows-clone] [-v] <path> [<commit-ish>]
 sharetree rm [-f [-f]] [--sync] <worktree>
 sharetree ls [--no-size]
 sharetree du [--all] [--raw] [<path>...]
@@ -93,6 +93,7 @@ sharetree setup volume|devdrive|status|mount|teardown|auto ...
 | `--warm` | Also reflink ignored build caches from the donor. See below. |
 | (`.worktreeinclude`) | Not an option: a file in the donor lists ignored paths every new worktree receives. See [`.worktreeinclude`](#worktreeinclude-ignored-files-every-worktree-needs). |
 | `--min-size N` | Reflink only files of at least N bytes. Default 2049; see "How it works". |
+| `--sparse <dir>` | Create a cone-mode sparse worktree holding only `<dir>` (repeat the option for more). The files inside the cone are still reflinked from the donor. Not with `--no-checkout`, `--orphan` or `--overlay`. |
 | `--no-cow` | Just run `git worktree add`. |
 | `--into-volume` | Put the worktree in the sharetree volume and leave a symlink at `<path>`. See below. |
 | `--no-volume` | Never use the volume, even with `auto_volume = true`. |

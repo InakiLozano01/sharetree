@@ -207,3 +207,140 @@ fn rm_resolves_parent_components_after_symlinks() {
     assert!(other.join("big.bin").is_file());
     assert!(repo.join("link").symlink_metadata().unwrap().is_symlink());
 }
+
+#[test]
+fn resumes_a_removal_interrupted_after_git_forgot_the_worktree() {
+    let sb = Sandbox::home();
+    let repo = sb.repo("main", &[]);
+    let tree = sb.p("checkout");
+    let trash = repo.join(".git/sharetree-trash");
+    for (parked, alias) in [
+        (trash.join("checkout-1"), false),
+        (sb.p(".sharetree-trash/checkout-1"), false),
+        (trash.join("checkout-1"), true),
+    ] {
+        sb.git(
+            &repo,
+            &["worktree", "add", "-q", "--detach", &tree.to_string_lossy()],
+        );
+        fs::create_dir_all(&trash).unwrap();
+        fs::create_dir_all(parked.parent().unwrap()).unwrap();
+        fs::rename(&tree, &parked).unwrap();
+        fs::rename(
+            repo.join(".git/worktrees/checkout"),
+            trash.join("checkout-1-admin"),
+        )
+        .unwrap();
+        fs::remove_file(parked.join("big.bin")).unwrap();
+        let unrelated = trash.join("elsewhere-2-admin");
+        write(
+            &unrelated.join("gitdir"),
+            format!("{}\n", sb.p("elsewhere/.git").display()).as_bytes(),
+        );
+        let mut requested = tree.clone();
+        if alias {
+            requested = sb.p("alias");
+            symlink(&tree, &requested).unwrap();
+        }
+
+        sb.sharetree_ok(&repo, &["rm", "--sync", &requested.to_string_lossy()]);
+        assert!(!parked.exists());
+        assert!(!trash.join("checkout-1-admin").exists());
+        assert!(unrelated.exists());
+        assert!(requested.symlink_metadata().is_err());
+
+        let again = sb.sharetree(&repo, &["rm", "--sync", &tree.to_string_lossy()]);
+        assert!(!again.status.success());
+    }
+}
+
+#[test]
+fn a_path_reused_after_an_interrupted_removal_is_not_touched() {
+    let sb = Sandbox::home();
+    let repo = sb.repo("main", &[]);
+    let tree = sb.p("checkout");
+    let trash = repo.join(".git/sharetree-trash");
+    sb.git(
+        &repo,
+        &["worktree", "add", "-q", "--detach", &tree.to_string_lossy()],
+    );
+    fs::create_dir_all(&trash).unwrap();
+    fs::rename(&tree, trash.join("checkout-1")).unwrap();
+    fs::rename(
+        repo.join(".git/worktrees/checkout"),
+        trash.join("checkout-1-admin"),
+    )
+    .unwrap();
+    write(&tree.join("mine"), b"keep");
+
+    let out = sb.sharetree(&repo, &["rm", "-f", "--sync", &tree.to_string_lossy()]);
+    assert!(!out.status.success());
+    assert_eq!(fs::read(tree.join("mine")).unwrap(), b"keep");
+}
+
+#[test]
+fn rm_parks_beside_a_worktree_on_another_filesystem() {
+    let sb = Sandbox::home();
+    let Some(elsewhere) = Sandbox::tmpfs() else {
+        return;
+    };
+    let repo = sb.repo("main", &[]);
+    let tree = elsewhere.p("checkout");
+    sb.git(
+        &repo,
+        &["worktree", "add", "-q", "--detach", &tree.to_string_lossy()],
+    );
+
+    let err = sb.sharetree_ok(&repo, &["rm", "--sync", &tree.to_string_lossy()]);
+    assert!(!err.contains("cannot park"), "{err}");
+    assert!(err.contains("parked and deleted: nothing is left"), "{err}");
+    assert!(!tree.exists());
+    assert!(!elsewhere.p(".sharetree-trash").exists());
+    assert_eq!(sb.git(&repo, &["worktree", "list"]).lines().count(), 1);
+}
+
+#[test]
+fn sync_names_a_path_that_exists_when_the_removal_ends() {
+    let sb = Sandbox::home();
+    let repo = sb.repo("main", &[]);
+    let tree = sb.p("checkout");
+    sb.git(
+        &repo,
+        &["worktree", "add", "-q", "--detach", &tree.to_string_lossy()],
+    );
+    fs::remove_dir_all(&tree).unwrap();
+    let real = sb.git(&repo, &["--exec-path"]).trim().to_string() + "/git";
+    let wrapper = sb.p("bin/git");
+    write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n'{real}' \"$@\" || exit\nif [ \"$1 $2\" = 'worktree remove' ]; then mkdir '{}'; fi\n",
+            tree.display()
+        )
+        .as_bytes(),
+    );
+    fs::set_permissions(
+        &wrapper,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let path = format!(
+        "{}:{}",
+        sb.p("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+
+    let out = sb
+        .sharetree_cmd(&repo)
+        .env("PATH", path)
+        .args(["rm", "--sync", &tree.to_string_lossy()])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains(&format!("the checkout path {} exists now", tree.display())),
+        "{err}"
+    );
+    assert!(!err.contains("the Git registration"), "{err}");
+}

@@ -276,13 +276,50 @@ fn remove_link(link: Option<&Alias>) -> Result<()> {
     Ok(())
 }
 
-fn remove_with_git(cwd: &Path, path: &Path, force: u8, link: Option<&Alias>) -> Result<i32> {
+fn report_result(original: &Path, admin: &Path, how: &str) {
+    let mut left = false;
+    for (what, path) in [
+        ("the checkout path", original),
+        ("the Git registration", admin),
+    ] {
+        let state = match path.symlink_metadata() {
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                continue
+            }
+            Err(e) => format!("cannot be checked ({e})"),
+            Ok(_) => "exists now, so another process may have created it".to_owned(),
+        };
+        left = true;
+        eprintln!(
+            "sharetree: note: {what} {} {state}; the removed worktree was {how}",
+            path.display()
+        );
+    }
+    if !left {
+        eprintln!(
+            "sharetree: {how}: nothing is left at {} or in Git's registration",
+            original.display()
+        );
+    }
+}
+
+fn remove_with_git(
+    cwd: &Path,
+    path: &Path,
+    admin: &Path,
+    force: u8,
+    link: Option<&Alias>,
+    sync: bool,
+) -> Result<i32> {
     let mut args: Vec<OsString> = vec!["worktree".into(), "remove".into()];
     args.extend((0..force).map(|_| OsString::from("--force")));
     args.extend(["--".into(), path.as_os_str().to_owned()]);
     let status = git::run_inherit(cwd, &args)?.code().unwrap_or(1);
     if status == 0 {
         remove_link(link)?;
+        if sync {
+            report_result(path, admin, "deleted by `git worktree remove`");
+        }
     }
     Ok(status)
 }
@@ -370,7 +407,53 @@ impl ParkedWorktree {
         fs::rename(admin, &self.admin).with_context(|| format!("unregistering {}", admin.display()))
     }
 
-    fn finish(self, original: &Path, link: Option<&Alias>, sync: bool) -> Result<i32> {
+    fn unregistered(path: &Path, common: &Path) -> Result<Option<Self>> {
+        let admin_trash = common.join(TRASH_DIR);
+        let entries = match fs::read_dir(&admin_trash) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", admin_trash.display())),
+        };
+        for entry in entries {
+            let admin = entry?.path();
+            let Some(id) = admin
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix("-admin"))
+            else {
+                continue;
+            };
+            let gitdir = admin.join("gitdir");
+            let belongs = read_git_file(&gitdir)
+                .map_err(Into::into)
+                .and_then(|link| decode_git_path(git::trim_nl(&link), &gitdir))
+                .is_ok_and(|link| {
+                    let registered = common.join("worktrees").join(id).join(link);
+                    registered.parent().is_some_and(|checkout| {
+                        checkout_path(&util::absolutize(checkout, common))
+                            .is_ok_and(|checkout| checkout == path)
+                    })
+                });
+            if belongs {
+                let here = admin_trash.join(id);
+                let checkout = if here.symlink_metadata().is_ok() {
+                    here
+                } else {
+                    local_trash_dir(path).join(id)
+                };
+                return Ok(Some(Self { checkout, admin }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn finish(
+        self,
+        original: &Path,
+        registration: &Path,
+        link: Option<&Alias>,
+        sync: bool,
+    ) -> Result<i32> {
         let alias_cleanup = remove_link(link);
         let paths = [&*self.checkout, &*self.admin];
         if sync || !cfg!(unix) || spawn_sweeper(&paths).is_err() {
@@ -380,6 +463,9 @@ impl ParkedWorktree {
         }
         alias_cleanup?;
         eprintln!("sharetree: removed worktree {}", original.display());
+        if sync {
+            report_result(original, registration, "parked and deleted");
+        }
         Ok(0)
     }
 }
@@ -453,6 +539,18 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         bail!("{} is an overlay worktree (Linux only)", target.display());
     }
     let Some(wt) = wt else {
+        let gone = target
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == ErrorKind::NotFound);
+        if let Some(parked) = gone
+            .then(|| ParkedWorktree::unregistered(&target, &common))
+            .transpose()?
+            .flatten()
+        {
+            let sync = a.sync;
+            let registration = parked.admin.clone();
+            return parked.finish(&target, &registration, link, sync);
+        }
         bail!("{} is not a worktree of this repository", a.path.display());
     };
 
@@ -502,7 +600,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         reject_submodule_worktrees(&admin)?;
         if let Some(parked) = ParkedWorktree::recover(&wt.path, &admin, &common)? {
             parked.unregister(&admin)?;
-            return parked.finish(&wt.path, link, a.sync);
+            return parked.finish(&wt.path, &admin, link, a.sync);
         }
         if ours && a.force < 2 {
             bail!(
@@ -511,7 +609,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
                 wt.path.display()
             );
         }
-        return remove_with_git(&cwd, &wt.path, a.force, link);
+        return remove_with_git(&cwd, &wt.path, &admin, a.force, link, a.sync);
     }
 
     reject_mounts(&wt.path)?;
@@ -529,7 +627,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
                 wt.path.display()
             );
             let git_force = if ours && wt.locked { 2 } else { a.force };
-            return remove_with_git(&cwd, &wt.path, git_force, link);
+            return remove_with_git(&cwd, &wt.path, &admin, git_force, link, a.sync);
         }
     };
     if let Err(err) = parked.unregister(&admin) {
@@ -542,7 +640,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         })?;
         return Err(err);
     }
-    parked.finish(&wt.path, link, a.sync)
+    parked.finish(&wt.path, &admin, link, a.sync)
 }
 
 fn trash_dir_for(wt: &Path, common: &Path) -> PathBuf {

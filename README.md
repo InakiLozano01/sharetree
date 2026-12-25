@@ -819,7 +819,6 @@ a final `git checkout` that sometimes takes 0.3 s for no work.
     opt-in hardlink backend;
   - growing a volume (`truncate` plus a filesystem resize, which needs
     root);
-  - macOS re-sharing;
   - the `recreate` policy class (e.g. run `uv sync`) and a free-space budget
     for `--warm`;
   - submodule worktrees, which git writes as empty directories, like

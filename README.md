@@ -126,8 +126,10 @@ sharetree setup volume|devdrive|status|mount|teardown|auto|git-hook ...
 modified or untracked files without `-f`, a locked one without `-f -f`, and
 the main worktree. It also refuses when your shell is inside the worktree.
 Then it renames the directory into `.git/sharetree-trash/`, drops git's
-registration, and deletes the files in the background (`--sync` waits).
-Branches are kept, as with git.
+registration, and deletes the files in the background. `--sync` waits, and then
+says whether anything exists at the path or in git's registration.
+Branches are kept, as with git. If `rm` is killed at any point, run the same
+command again to finish it.
 
 **`ls`** lists worktrees with their exclusive bytes. **`du`** shows apparent
 size next to exclusive bytes; see "Why `du` lies".
@@ -389,6 +391,14 @@ finished worktree and stops a running `post-checkout` hook. The plain
 `git worktree add` fallback stays git's own behaviour. On Windows, console
 Ctrl+C and Ctrl+Break get the same cleanup and exit with 130 and 149 (128 plus
 SIGINT and SIGBREAK). Closing the console window is not handled.
+
+**If `add` is killed** (SIGKILL, power loss), run the same command again. `add`
+keeps a locked record in `.git/sharetree-pending/` until the checkout is
+complete. The next `add` for that path finds the record, removes the unfinished
+worktree and the branch that `-b` had created, and starts over. It removes
+nothing when the leftover holds an edited, untracked or ignored file or a new
+commit; it names what it found and keeps the directory. `--overlay` has no such
+record.
 
 **Why the clones are re-read.** A reflinked file starts with an empty page
 cache, even when the donor is cached, so hashing it reads the data from disk

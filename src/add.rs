@@ -1305,9 +1305,6 @@ mod engine {
         trace: &Trace,
     ) -> Result<CheckoutOutcome> {
         let dest_arg = a.path.as_ref().expect("checked by caller");
-        let dev =
-            util::device_id(anchor).context("cannot identify the destination's filesystem")?;
-
         let wts = git::list_worktrees(cwd)?;
         let cands = match &a.from {
             Some(from) => {
@@ -1315,7 +1312,7 @@ mod engine {
                 let top =
                     git::toplevel(&from).with_context(|| format!("--from {}", from.display()))?;
                 let head = git::rev_parse_commit(&top, OsStr::new("HEAD"))?;
-                if util::device_id(&top) != Some(dev) {
+                if !util::same_filesystem(&top, anchor) {
                     return delegate(
                         a,
                         cwd,
@@ -1325,14 +1322,14 @@ mod engine {
                 vec![Cand { path: top, head }]
             }
             None => {
-                let mut c = candidates(&wts, cwd, dest, dev);
+                let mut c = candidates(&wts, cwd, dest, anchor);
                 if let Some(seed) = preferred_donor {
                     if let Some(w) = wts
                         .iter()
                         .find(|w| util::canon(&w.path) == util::canon(seed))
                     {
                         if let Some(head) = &w.head {
-                            if util::device_id(&w.path) == Some(dev) {
+                            if util::same_filesystem(&w.path, anchor) {
                                 c.retain(|x| util::canon(&x.path) != util::canon(seed));
                                 c.insert(
                                     0,
@@ -1526,7 +1523,7 @@ mod engine {
         }
     }
 
-    fn candidates(wts: &[git::Worktree], cwd: &Path, dest: &Path, dev: u64) -> Vec<Cand> {
+    fn candidates(wts: &[git::Worktree], cwd: &Path, dest: &Path, anchor: &Path) -> Vec<Cand> {
         let mut first = Vec::new();
         let mut others = Vec::new();
         for w in wts {
@@ -1537,7 +1534,7 @@ mod engine {
             let Ok(md) = fs::metadata(&w.path) else {
                 continue;
             };
-            if util::device_id(&w.path) != Some(dev) {
+            if !util::same_filesystem(&w.path, anchor) {
                 continue;
             }
             let c = Cand {

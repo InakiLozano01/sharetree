@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::path::Path;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -183,4 +184,41 @@ pub fn fs_name(path: &std::path::Path) -> &'static str {
         Some(_) => "other",
         None => "unknown",
     }
+}
+
+#[repr(C)]
+struct BtrfsFsInfo {
+    max_id: u64,
+    num_devices: u64,
+    fsid: [u8; 16],
+    rest: [u8; 992],
+}
+
+const BTRFS_IOC_FS_INFO: libc::Ioctl = libc::_IOR::<BtrfsFsInfo>(0x94, 31);
+const _: () = {
+    assert!(std::mem::size_of::<BtrfsFsInfo>() == 1024);
+    assert!(std::mem::offset_of!(BtrfsFsInfo, fsid) == 16);
+};
+
+pub fn btrfs_fsid(file: &File) -> Option<[u8; 16]> {
+    let fd = file.as_raw_fd();
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(fd, &mut stat) } != 0
+        || i128::from(stat.f_type) != i128::from(libc::BTRFS_SUPER_MAGIC)
+    {
+        return None;
+    }
+    let mut info: BtrfsFsInfo = unsafe { std::mem::zeroed() };
+    (unsafe { libc::ioctl(fd, BTRFS_IOC_FS_INFO, &mut info) } == 0).then_some(info.fsid)
+}
+
+pub fn btrfs_fsid_at(path: &Path) -> Option<[u8; 16]> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()
+        .as_ref()
+        .and_then(btrfs_fsid)
 }

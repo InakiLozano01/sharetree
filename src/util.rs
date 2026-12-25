@@ -77,6 +77,18 @@ pub fn device_id(_p: &Path) -> Option<u64> {
     None
 }
 
+pub fn same_filesystem(a: &Path, b: &Path) -> bool {
+    let (Some(first), Some(second)) = (device_id(a), device_id(b)) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    if first != second {
+        let id = crate::linux::btrfs_fsid_at(a);
+        return id.is_some() && id == crate::linux::btrfs_fsid_at(b);
+    }
+    first == second
+}
+
 #[cfg(unix)]
 pub fn exec_bit_matches(m: &std::fs::Metadata, exec: bool) -> bool {
     use std::os::unix::fs::PermissionsExt;

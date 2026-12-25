@@ -1,4 +1,6 @@
-use std::fs::{self, File, OpenOptions};
+#[cfg(any(target_os = "macos", test))]
+use std::fs;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -60,7 +62,7 @@ impl Drop for PendingFile<'_> {
     fn drop(&mut self) {
         self.close();
         if !self.keep {
-            let _ = fs::remove_file(self.path);
+            crate::index::discard(self.path);
         }
     }
 }

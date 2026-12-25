@@ -125,9 +125,20 @@ pub fn verify_clone(
     };
     let verified = verify();
     if verified.is_none() {
-        let _ = fs::remove_file(full);
+        discard(&full);
     }
     verified
+}
+
+#[cfg(any(unix, windows))]
+pub fn discard(clone: &Path) {
+    match fs::remove_file(clone) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => eprintln!(
+            "sharetree: warning: cannot remove the discarded clone {}: {e}",
+            clone.display()
+        ),
+        _ => {}
+    }
 }
 
 #[cfg(any(unix, windows))]
@@ -162,7 +173,7 @@ pub fn seed_worktree(
             seeded.bytes += size;
             entries.push(entry);
         } else {
-            let _ = fs::remove_file(full);
+            discard(&full);
         }
     }
     seeded.entries = entries.len();

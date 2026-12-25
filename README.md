@@ -33,17 +33,35 @@ sharetree: reflinked 62408 of 97371 files (1.5 GiB) from /src/linux; git wrote t
 **Release binaries** will be available from
 [GitHub Releases](https://github.com/InakiLozano01/sharetree/releases) after the
 first tag ships. The workflow builds Linux x86_64/aarch64 static musl,
-macOS x86_64/arm64, and Windows x86_64 archives. These commands verify and
-install a Linux or macOS archive once it is available.
+macOS x86_64/arm64, and Windows x86_64 archives. Rust is not needed. On Linux
+and macOS this command installs or upgrades to the version you name, without
+questions:
 
 ```sh
-v=0.1.0 target=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin, ...
-curl -LO "https://github.com/InakiLozano01/sharetree/releases/download/v$v/sharetree-v$v-$target.tar.gz"
-curl -LO "https://github.com/InakiLozano01/sharetree/releases/download/v$v/sharetree-v$v-$target.tar.gz.sha256"
-sha256sum -c "sharetree-v$v-$target.tar.gz.sha256"     # macOS: shasum -a 256 -c
-tar xzf "sharetree-v$v-$target.tar.gz"
-install -m755 "sharetree-v$v-$target"/{sharetree,git-sharetree} ~/.local/bin/
+v=v0.2.0
+curl -fsSL "https://github.com/InakiLozano01/sharetree/releases/download/$v/install.sh" | sh -s -- "$v"
 ```
+
+It checks the archive's SHA-256, installs `sharetree` and `git-sharetree` into
+`~/.local/bin` (`SHARETREE_BIN_DIR` changes that), and replaces each file with
+a rename, so commands already running are not disturbed. If a download or a check
+fails, the installed version stays. Without a version it installs the latest
+release. On Windows, unpack the `.zip` after checking its `.sha256` file.
+
+**Hosts that run agents.** Run the same command on every host with the same
+version, then check it from the environment of the agent's service, because a
+service often has a shorter `PATH` than a login shell:
+
+```sh
+sharetree --version      # sharetree 0.2.0 (<commit>)
+sharetree doctor <directory for new worktrees>
+```
+
+`--version` prints the commit the binary was built from, so two builds with the
+same number can be told apart. Where sharetree is not installed, use plain
+`git worktree add` and `git worktree remove`. `sharetree rm` also removes worktrees
+made by plain git, and `git worktree remove` removes sharetree's, except overlay
+worktrees and those in a sharetree volume.
 
 **Arch Linux (AUR):** Package templates for `sharetree-bin` (release binaries)
 and `sharetree` (source) live in [`packaging/aur/`](packaging/aur). They still
@@ -64,10 +82,13 @@ or an alias works as well: `ln -s "$(command -v sharetree)"
 
 Needs git ≥ 2.40 (`check-attr --source`).
 
-**Releasing** (maintainers): push a `v*` tag; `.github/workflows/release.yml`
-runs fmt, clippy and the tests, builds the five targets, and attaches the
-archives and their `.sha256` files to the release. Then update `pkgver` and
-the checksums in both PKGBUILDs and regenerate `.SRCINFO`.
+**Releasing** (maintainers): run the `release` workflow by hand on `main` with
+`publish` off to rehearse the build. Then set the version in `Cargo.toml` and
+push the matching `v*` tag. `.github/workflows/release.yml` refuses a tag that
+does not match, runs fmt, clippy and the tests, builds the five targets,
+and attaches the archives, their `.sha256` files and
+`install.sh` to the release. Afterwards run `scripts/update-aur.sh <version>`
+to fill in both AUR packages, and build them with `makepkg` on Arch.
 
 ## Usage
 

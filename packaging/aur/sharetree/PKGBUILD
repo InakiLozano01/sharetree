@@ -1,5 +1,5 @@
 pkgname=sharetree
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Copy-on-write git worktrees: reflink unchanged tracked files, verify every byte, let git write the rest'
 arch=('x86_64' 'aarch64')

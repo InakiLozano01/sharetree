@@ -237,6 +237,8 @@ pub fn run(args: &[OsString]) -> Result<i32> {
     Ok(code)
 }
 
+const REGISTERING: &str = "SHARETREE_REGISTERING";
+
 const NO_CLONE: &str =
     "copy-on-write worktrees are not enabled on this platform (ReFS block cloning is off by default, see README)";
 
@@ -758,6 +760,12 @@ fn registration_args(a: &AddArgs, dest: &OsStr) -> Vec<OsString> {
     add_args(a, &tail)
 }
 
+fn register(cwd: &Path, args: &[OsString]) -> Result<ExitStatus> {
+    let mut git = git::cmd(cwd);
+    git.env(REGISTERING, "1").args(args);
+    interrupt::status(&mut git).context("failed to run git")
+}
+
 fn branch_ref(name: &str) -> OsString {
     format!("refs/heads/{name}").into()
 }
@@ -889,7 +897,7 @@ fn delegate_staged(a: &AddArgs, cwd: &Path, donor: Option<&Path>) -> Result<Chec
     let dest = cwd.join(a.path.as_ref().expect("checked by caller"));
     let created = CreatedBranch::planned(cwd, a);
     interrupt::begin();
-    let status = git::run_inherit(cwd, &registration_args(a, dest.as_os_str()))?;
+    let status = register(cwd, &registration_args(a, dest.as_os_str()))?;
     if !status.success() {
         registration_interrupted(cwd, created.as_ref())?;
         return Ok(CheckoutOutcome::Delegated(status));
@@ -930,7 +938,8 @@ fn delegate_staged(a: &AddArgs, cwd: &Path, donor: Option<&Path>) -> Result<Chec
 }
 
 fn delegate(a: &AddArgs, cwd: &Path, why: &str) -> Result<CheckoutOutcome> {
-    if !a.quiet {
+    let nested = a.no_checkout && std::env::var_os(REGISTERING).is_some();
+    if !a.quiet && !nested {
         eprintln!("sharetree: {why}; running plain `git worktree add`");
     }
     #[cfg(unix)]
@@ -1233,7 +1242,7 @@ mod engine {
         let (status, early) = std::thread::scope(|s| {
             let h = s.spawn(move || {
                 let _lock = lock;
-                git::run_inherit(cwd, &add_args)
+                super::register(cwd, &add_args)
             });
             let early = guess.as_deref().map(|sha| scan_target(cwd, sha));
             (h.join().expect("git worktree add thread"), early)

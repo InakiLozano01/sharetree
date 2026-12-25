@@ -161,3 +161,34 @@ fn a_failed_add_keeps_gits_exit_status_and_leaves_no_worktree() {
     );
     assert_eq!(sb.git(&main, &["worktree", "list"]).lines().count(), 1);
 }
+
+#[test]
+fn a_wrapper_that_sends_git_back_to_sharetree_prints_no_false_fallback() {
+    let Some(sb) = Sandbox::reflink() else { return };
+    let main = sb.repo("main", &[]);
+    let wrappers = sb.p("wrappers");
+    let real = sb.git(&main, &["--exec-path"]).trim().to_string() + "/git";
+    write(
+        &wrappers.join("git"),
+        format!(
+            "#!/bin/sh\nif [ \"$1 $2\" = 'worktree add' ] && [ -z \"$NESTED\" ]; then\n shift 2\n NESTED=1 exec '{BIN}' add \"$@\"\nfi\nexec '{real}' \"$@\"\n"
+        )
+        .as_bytes(),
+    );
+    std::fs::set_permissions(
+        wrappers.join("git"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let (_, path) = dest(&sb, "wt");
+    let mut cmd = sb.sharetree_cmd(&main);
+    let out = cmd
+        .env("PATH", path_with(&[&wrappers]))
+        .args(["add", "--detach", &path])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = ok(&out);
+    assert!(reflinked(&err) > 0, "{err}");
+    assert!(!err.contains("nothing to clone"), "{err}");
+}

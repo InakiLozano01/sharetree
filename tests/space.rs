@@ -136,6 +136,33 @@ fn btrfs_exclusive_bytes_are_near_zero() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn add_shares_blocks_across_btrfs_subvolumes() {
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(sb) = Sandbox::btrfs() else { return };
+    let main = big_repo(&sb);
+    let volume = sb.p("volume");
+    if !create_btrfs_subvolume(&volume) {
+        return;
+    }
+    assert_ne!(
+        main.metadata().unwrap().dev(),
+        volume.metadata().unwrap().dev()
+    );
+    let cow = volume.join("cow");
+    let err = sb.sharetree_ok(&main, &["add", "--detach", &cow.to_string_lossy()]);
+    assert!(reflinked(&err) > 0, "{err}");
+    assert_eq!(snapshot(&main), snapshot(&cow));
+    let Some(cow) = exclusive(&cow) else {
+        assert!(!require_btrfs(), "`btrfs filesystem du` is required");
+        eprintln!("SKIP: `btrfs filesystem du` unavailable");
+        return;
+    };
+    assert!(cow < 256 * 1024, "cow exclusive {cow}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn reshare_recovers_sharing_after_git_rewrites() {
     use std::os::unix::fs::MetadataExt;
 

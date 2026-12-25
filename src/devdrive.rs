@@ -21,7 +21,7 @@ impl Opts {
         if !self.letter.is_ascii_alphabetic() {
             bail!("--letter must be a drive letter, got {:?}", self.letter);
         }
-        if matches!(self.letter.to_ascii_uppercase(), 'A' | 'B' | 'C') {
+        if matches!(self.letter.to_ascii_uppercase(), 'A'..='C') {
             bail!("--letter {}: pick a free letter such as Q", self.letter);
         }
         if self.size_bytes < MIN_SIZE_BYTES {

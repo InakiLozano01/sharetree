@@ -9,8 +9,9 @@ use crate::backend::{self, Decision, Hint};
 use crate::config::{Config, Volume};
 #[cfg(unix)]
 use crate::include;
+use crate::pending::{self, Leftover, Pending, Record};
 use crate::util::Trace;
-use crate::{git, interrupt, util, volume};
+use crate::{git, interrupt, rm, util, volume};
 
 pub const DEFAULT_MIN_SIZE: u64 = 2049;
 
@@ -35,6 +36,7 @@ pub struct AddArgs {
     pub windows_clone: bool,
     pub internal: bool,
     pub sparse: Vec<OsString>,
+    pub requested: Option<PathBuf>,
 }
 
 impl AddArgs {
@@ -268,6 +270,13 @@ fn dispatch(a: &AddArgs) -> Result<(i32, PathBuf)> {
     let cwd = std::env::current_dir()?;
     let dest = cwd.join(a.path.as_ref().expect("checked by caller"));
     let plain = |why: &str| Ok((delegate(a, &cwd, why)?.code(), dest.clone()));
+    let common = match git::context_override() {
+        None => git::common_dir(&cwd).ok(),
+        Some(_) => None,
+    };
+    if let Some(common) = &common {
+        recover_interrupted(a, &cwd, common, &dest);
+    }
 
     let cfg = cfg!(windows).then(Config::load);
     let clone_enabled = cfg!(unix)
@@ -302,7 +311,7 @@ fn dispatch(a: &AddArgs) -> Result<(i32, PathBuf)> {
     if clone_enabled && std::env::var_os("SHARETREE_FORCE_FALLBACK").is_some() {
         return plain("SHARETREE_FORCE_FALLBACK is set");
     }
-    let Ok(common) = git::common_dir(&cwd) else {
+    let Some(common) = common else {
         return plain(if clone_enabled {
             "not inside a git repository"
         } else {
@@ -641,7 +650,8 @@ impl Placement {
             volume::unique_child(&repo_root, &name)
         };
         let reason = volume::volume_lock_reason(&v.name);
-        let args = a.relocated(&real, Some(&reason));
+        let mut args = a.relocated(&real, Some(&reason));
+        args.requested = Some(requested.to_path_buf());
         Ok(Self {
             requested: requested.to_path_buf(),
             real,
@@ -872,7 +882,110 @@ fn register_lock(cwd: &Path) -> Result<std::fs::File> {
     Ok(f)
 }
 
-fn rollback_registration(cwd: &Path, dest: &Path, created: Option<&CreatedBranch>) {
+fn begin_pending(
+    a: &AddArgs,
+    cwd: &Path,
+    dest: &Path,
+    created: Option<&CreatedBranch>,
+) -> Option<(Pending, Record)> {
+    let occupied = dest.symlink_metadata().is_ok()
+        && std::fs::read_dir(dest).map_or(true, |mut entries| entries.next().is_some());
+    if occupied || a.no_checkout || a.orphan || git::context_override().is_some() {
+        return None;
+    }
+    let common = git::common_dir(cwd).ok()?;
+    let start = a.commitish.as_deref().unwrap_or(OsStr::new("HEAD"));
+    let record = Record {
+        requested: util::absolutize(a.requested.as_deref().unwrap_or(dest), cwd),
+        dest: dest.to_path_buf(),
+        head: git::rev_parse_commit(cwd, start).unwrap_or_default(),
+        branch: created.map(|branch| branch.name.clone()),
+    };
+    match Pending::begin(&common, &record) {
+        Ok(pending) => pending.map(|pending| (pending, record)),
+        Err(e) => {
+            eprintln!("sharetree: warning: an interrupted add could not be resumed later: {e:#}");
+            None
+        }
+    }
+}
+
+fn confirm_pending(pending: &mut Option<(Pending, Record)>, target: &str) {
+    if let Some((pending, record)) = pending.as_mut().filter(|(_, r)| r.head != target) {
+        record.head = target.to_owned();
+        if let Err(e) = pending.write(record) {
+            eprintln!("sharetree: warning: {e:#}");
+        }
+    }
+}
+
+fn recover_interrupted(a: &AddArgs, cwd: &Path, common: &Path, requested: &Path) {
+    let found =
+        pending::interrupted(common, &util::absolutize(requested, cwd)).unwrap_or_else(|e| {
+            eprintln!("sharetree: warning: cannot look for an interrupted add: {e:#}");
+            Vec::new()
+        });
+    for (pending, record) in found {
+        let settled = clear_leftover(a, cwd, common, &record).unwrap_or_else(|e| {
+            eprintln!(
+                "sharetree: warning: cannot clear what an interrupted `sharetree add` left at {}: {e:#}",
+                record.dest.display()
+            );
+            false
+        });
+        if !settled {
+            std::mem::forget(pending);
+        }
+    }
+}
+
+fn clear_leftover(a: &AddArgs, cwd: &Path, common: &Path, record: &Record) -> Result<bool> {
+    let dest = &record.dest;
+    if rm::registered_admin(common, dest)?.is_some() {
+        if dest.symlink_metadata().is_ok() {
+            match pending::inspect(record)? {
+                Leftover::Unfinished => {}
+                Leftover::Complete => return Ok(true),
+                Leftover::Foreign(why) => {
+                    eprintln!(
+                        "sharetree: an interrupted `sharetree add` left {}, and {why}; keeping it. \
+                         Remove it with `sharetree rm -f -f {}` to start again",
+                        dest.display(),
+                        dest.display()
+                    );
+                    return Ok(false);
+                }
+            }
+        } else if !dest.parent().is_some_and(Path::is_dir) {
+            return Ok(false);
+        }
+        if !rollback_registration(cwd, dest, None) {
+            return Ok(false);
+        }
+        if !a.quiet {
+            eprintln!(
+                "sharetree: removed the unfinished worktree an interrupted `sharetree add` left at {}",
+                dest.display()
+            );
+        }
+    } else if util::absolutize(dest, cwd) != record.requested {
+        let _ = std::fs::remove_dir(dest);
+    }
+    let retried = created_branch(&a.forward).filter(|name| record.branch.as_ref() == Some(name));
+    if let Some(name) = retried {
+        let full = branch_ref(&name);
+        let in_use = git::list_worktrees(cwd)?
+            .iter()
+            .any(|w| w.branch.as_deref().map(OsStr::new) == Some(full.as_os_str()));
+        if !in_use {
+            let sha = record.head.clone();
+            CreatedBranch { name, sha }.delete(cwd);
+        }
+    }
+    Ok(true)
+}
+
+fn rollback_registration(cwd: &Path, dest: &Path, created: Option<&CreatedBranch>) -> bool {
     let _lock = register_lock(cwd)
         .inspect_err(|e| {
             eprintln!("sharetree: warning: cannot lock worktree registration for cleanup: {e:#}");
@@ -891,10 +1004,22 @@ fn rollback_registration(cwd: &Path, dest: &Path, created: Option<&CreatedBranch
     );
     if let Err(e) = removed {
         eprintln!("sharetree: warning: could not remove the unfinished worktree: {e:#}");
-        return;
+        return false;
     }
     if let Some(branch) = created {
         branch.delete(cwd);
+    }
+    true
+}
+
+fn undo_registration(
+    cwd: &Path,
+    dest: &Path,
+    created: Option<&CreatedBranch>,
+    pending: Option<(Pending, Record)>,
+) {
+    if !rollback_registration(cwd, dest, created) {
+        std::mem::forget(pending);
     }
 }
 
@@ -903,6 +1028,7 @@ fn delegate_staged(a: &AddArgs, cwd: &Path, donor: Option<&Path>) -> Result<Chec
     let _ = donor;
     let dest = cwd.join(a.path.as_ref().expect("checked by caller"));
     let created = CreatedBranch::planned(cwd, a);
+    let mut pending = begin_pending(a, cwd, &dest, created.as_ref());
     interrupt::begin();
     let status = register(cwd, &registration_args(a, dest.as_os_str()))?;
     if !status.success() {
@@ -912,6 +1038,10 @@ fn delegate_staged(a: &AddArgs, cwd: &Path, donor: Option<&Path>) -> Result<Chec
     let populated = (|| -> Result<ExitStatus> {
         interrupt::pause("registered");
         interrupt::check()?;
+        confirm_pending(
+            &mut pending,
+            &git::rev_parse_commit(&dest, OsStr::new("HEAD"))?,
+        );
         if !a.sparse.is_empty() {
             set_sparse(&dest, &a.sparse)?;
         }
@@ -929,6 +1059,7 @@ fn delegate_staged(a: &AddArgs, cwd: &Path, donor: Option<&Path>) -> Result<Chec
     })();
     match populated {
         Ok(status) if status.success() => {
+            drop(pending);
             interrupt::commit();
             let head = git::rev_parse_commit(&dest, OsStr::new("HEAD"))?;
             #[cfg(unix)]
@@ -938,7 +1069,7 @@ fn delegate_staged(a: &AddArgs, cwd: &Path, donor: Option<&Path>) -> Result<Chec
             Ok(CheckoutOutcome::Populated(post_checkout(&dest, &head)?))
         }
         result => {
-            rollback_registration(cwd, &dest, created.as_ref());
+            undo_registration(cwd, &dest, created.as_ref(), pending);
             result.map(CheckoutOutcome::Delegated)
         }
     }
@@ -959,7 +1090,12 @@ fn delegate(a: &AddArgs, cwd: &Path, why: &str) -> Result<CheckoutOutcome> {
     if !a.sparse.is_empty() {
         return delegate_staged(a, cwd, donor.as_deref());
     }
+    let pending = a.path.as_ref().and_then(|path| {
+        let created = CreatedBranch::planned(cwd, a);
+        begin_pending(a, cwd, &cwd.join(path), created.as_ref())
+    });
     let status = git::run_inherit(cwd, &add_args(a, &a.git_args))?;
+    drop(pending);
     #[cfg(unix)]
     if let Some(donor) = donor.filter(|_| status.success()) {
         let dest = cwd.join(a.path.as_ref().expect("checked by caller"));
@@ -1077,6 +1213,7 @@ mod engine {
             .with_context(|| format!("opening the volume seed lock in {}", repo_root.display()))?;
         lock.lock()
             .with_context(|| format!("locking the volume seed in {}", repo_root.display()))?;
+        super::recover_interrupted(a, cwd, &git::common_dir(cwd)?, &seed);
         let rev = a
             .commitish
             .clone()
@@ -1244,6 +1381,7 @@ mod engine {
             Err(e) => return Err(e.context("cannot lock worktree registration")),
         };
         let created = super::CreatedBranch::planned(cwd, a);
+        let mut pending = super::begin_pending(a, cwd, dest, created.as_ref());
         interrupt::begin();
         let t = Instant::now();
         let (status, early) = std::thread::scope(|s| {
@@ -1269,6 +1407,7 @@ mod engine {
                 super::set_sparse(dest, &a.sparse)?;
             }
             let target = git::rev_parse_commit(dest, OsStr::new("HEAD"))?;
+            super::confirm_pending(&mut pending, &target);
             let scanned = match early {
                 Some(Ok(scanned)) if scanned.sha == target => Ok(scanned),
                 _ => scan_target(cwd, &target),
@@ -1290,17 +1429,18 @@ mod engine {
         let (target, report) = match prepared {
             Ok((status, target, report)) if status.success() => {
                 lifecycle = lifecycle.advance(Lifecycle::Populated)?;
+                drop(pending);
                 interrupt::commit();
                 (target, report)
             }
             Ok((status, _, _)) => {
                 let _ = lifecycle.advance(Lifecycle::RolledBack);
-                super::rollback_registration(cwd, dest, created.as_ref());
+                super::undo_registration(cwd, dest, created.as_ref(), pending);
                 return Ok(CheckoutOutcome::Unpopulated(status.code().unwrap_or(1)));
             }
             Err(e) => {
                 let _ = lifecycle.advance(Lifecycle::RolledBack);
-                super::rollback_registration(cwd, dest, created.as_ref());
+                super::undo_registration(cwd, dest, created.as_ref(), pending);
                 return Err(e);
             }
         };

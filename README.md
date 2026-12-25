@@ -259,6 +259,8 @@ directory (`git rev-parse --absolute-git-dir`), so a failure leaves a trace.
 - **Only new worktrees.** Worktrees that already exist keep their files. Run
   `sharetree include <path>` and `sharetree reshare <path>` for those.
 
+Agents and orchestrators that call `git worktree add` themselves can get sharetree from the start: see the `git` script for one service's `PATH` in [integrations/git-shim](integrations/git-shim/README.md).
+
 Agents that run a setup script after their own `git worktree add` (Codex app, Cursor, Conductor, Paradev, Zed, Windsurf, Sculptor, vibe-kanban): see [integrations/setup-script](integrations/setup-script/README.md).
 
 ### `--warm`: ignored build caches

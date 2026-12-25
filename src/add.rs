@@ -38,10 +38,17 @@ pub struct AddArgs {
 }
 
 impl AddArgs {
+    pub fn locks(&self) -> bool {
+        self.forward.iter().any(|arg| {
+            arg.to_str()
+                .is_some_and(|s| s.starts_with("--lo") && "--lock".starts_with(s))
+        })
+    }
+
     pub fn relocated(&self, path: &Path, lock_reason: Option<&str>) -> AddArgs {
         let mut a = self.clone();
         if let Some(r) = lock_reason {
-            if !a.forward.iter().any(|f| f == "--lock") {
+            if !a.locks() {
                 a.forward
                     .extend(["--lock".into(), "--reason".into(), OsString::from(r)]);
             }
@@ -2048,6 +2055,19 @@ mod tests {
         let abbreviated = parse(&os(&["--check", "--no-check", "wt"])).unwrap();
         assert!(abbreviated.no_checkout);
         assert!(abbreviated.forward.is_empty());
+    }
+
+    #[test]
+    fn a_relocated_worktree_keeps_the_lock_reason_the_user_gave() {
+        for lock in ["--lo", "--loc", "--lock"] {
+            let a = parse(&os(&[lock, "--reason=mine", "wt"])).unwrap();
+            let moved = a.relocated(Path::new("/v/wt"), Some("sharetree volume"));
+            assert_eq!(moved.git_args, os(&[lock, "--reason=mine", "/v/wt"]));
+        }
+        let moved = parse(&os(&["wt"]))
+            .unwrap()
+            .relocated(Path::new("/v/wt"), Some("why"));
+        assert_eq!(moved.git_args, os(&["--lock", "--reason", "why", "/v/wt"]));
     }
 
     #[test]

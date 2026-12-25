@@ -1,0 +1,62 @@
+#!/bin/sh
+
+real=
+rest=
+old_ifs=$IFS
+IFS=:
+set -f
+for dir in $PATH; do
+    if [ "${dir:-.}/git" -ef "$0" ]; then
+        continue
+    fi
+    rest=$rest${rest:+:}${dir:-.}
+    if [ -z "$real" ] && [ -f "${dir:-.}/git" ] && [ -x "${dir:-.}/git" ]; then
+        real=${dir:-.}/git
+    fi
+done
+set +f
+IFS=$old_ifs
+
+if [ -z "$real" ]; then
+    echo "git: the sharetree shim found no other git on PATH" >&2
+    exit 127
+fi
+
+state=options
+at=0
+for arg do
+    case $state in
+        value) state=options ;;
+        worktree)
+            [ "$arg" = add ] && state=add
+            break
+            ;;
+        options)
+            case $arg in
+                -C | -c | --git-dir | --work-tree | --namespace | --super-prefix | --config-env | --attr-source)
+                    state=value
+                    ;;
+                -h | --help | -v | --version) break ;;
+                -*) ;;
+                worktree) state=worktree ;;
+                *) break ;;
+            esac
+            ;;
+    esac
+    at=$((at + 1))
+done
+
+if [ "$state" != add ] || ! (PATH=$rest; command -v git-sharetree) >/dev/null 2>&1; then
+    exec "$real" "$@"
+fi
+
+i=1
+for arg do
+    shift
+    if [ "$i" -eq "$at" ]; then
+        arg=sharetree
+    fi
+    set -- "$@" "$arg"
+    i=$((i + 1))
+done
+PATH=$rest SHARETREE_NO_PROMPT=${SHARETREE_NO_PROMPT-1} exec "$real" "$@"

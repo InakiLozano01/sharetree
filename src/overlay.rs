@@ -585,7 +585,7 @@ mod linux {
             let mut args: Vec<OsString> =
                 vec!["worktree".into(), "add".into(), "--no-checkout".into()];
             args.extend(a.forward.iter().cloned());
-            if !a.forward.iter().any(|f| f == "--lock") {
+            if !a.locks() {
                 args.extend([
                     "--lock".into(),
                     "--reason".into(),

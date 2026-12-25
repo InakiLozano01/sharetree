@@ -199,8 +199,11 @@ printf '::endgroup::\n'
 
 run_scenario dropin identity
 run_scenario space writes_do_not_leak_between_worktrees
+run_scenario resume_add the_same_cow_add_succeeds_after_a_kill
+run_scenario git_shim a_wrapper_that_sends_git_back_to_sharetree_prints_no_false_fallback
 if [[ $filesystem == btrfs ]]; then
     run_scenario space btrfs_exclusive_bytes_are_near_zero
+    run_scenario space add_shares_blocks_across_btrfs_subvolumes
     run_scenario space reshare_recovers_sharing_after_git_rewrites
     run_scenario space reshare_all_inventories_each_checkout_once_and_recovers_sharing
     run_scenario space reshare_all_skips_stale_checkout_registrations

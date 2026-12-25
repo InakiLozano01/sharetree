@@ -33,17 +33,35 @@ sharetree: reflinked 62408 of 97371 files (1.5 GiB) from /src/linux; git wrote t
 **Release binaries** will be available from
 [GitHub Releases](https://github.com/InakiLozano01/sharetree/releases) after the
 first tag ships. The workflow builds Linux x86_64/aarch64 static musl,
-macOS x86_64/arm64, and Windows x86_64 archives. These commands verify and
-install a Linux or macOS archive once it is available.
+macOS x86_64/arm64, and Windows x86_64 archives. Rust is not needed. On Linux
+and macOS this command installs or upgrades to the version you name, without
+questions:
 
 ```sh
-v=0.1.0 target=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin, ...
-curl -LO "https://github.com/InakiLozano01/sharetree/releases/download/v$v/sharetree-v$v-$target.tar.gz"
-curl -LO "https://github.com/InakiLozano01/sharetree/releases/download/v$v/sharetree-v$v-$target.tar.gz.sha256"
-sha256sum -c "sharetree-v$v-$target.tar.gz.sha256"     # macOS: shasum -a 256 -c
-tar xzf "sharetree-v$v-$target.tar.gz"
-install -m755 "sharetree-v$v-$target"/{sharetree,git-sharetree} ~/.local/bin/
+v=v0.2.0
+curl -fsSL "https://github.com/InakiLozano01/sharetree/releases/download/$v/install.sh" | sh -s -- "$v"
 ```
+
+It checks the archive's SHA-256, installs `sharetree` and `git-sharetree` into
+`~/.local/bin` (`SHARETREE_BIN_DIR` changes that), and replaces each file with
+a rename, so commands already running are not disturbed. If a download or a check
+fails, the installed version stays. Without a version it installs the latest
+release. On Windows, unpack the `.zip` after checking its `.sha256` file.
+
+**Hosts that run agents.** Run the same command on every host with the same
+version, then check it from the environment of the agent's service, because a
+service often has a shorter `PATH` than a login shell:
+
+```sh
+sharetree --version      # sharetree 0.2.0 (<commit>)
+sharetree doctor <directory for new worktrees>
+```
+
+`--version` prints the commit the binary was built from, so two builds with the
+same number can be told apart. Where sharetree is not installed, use plain
+`git worktree add` and `git worktree remove`. `sharetree rm` also removes worktrees
+made by plain git, and `git worktree remove` removes sharetree's, except overlay
+worktrees and those in a sharetree volume.
 
 **Arch Linux (AUR):** Package templates for `sharetree-bin` (release binaries)
 and `sharetree` (source) live in [`packaging/aur/`](packaging/aur). They still
@@ -64,10 +82,13 @@ or an alias works as well: `ln -s "$(command -v sharetree)"
 
 Needs git ≥ 2.40 (`check-attr --source`).
 
-**Releasing** (maintainers): push a `v*` tag; `.github/workflows/release.yml`
-runs fmt, clippy and the tests, builds the five targets, and attaches the
-archives and their `.sha256` files to the release. Then update `pkgver` and
-the checksums in both PKGBUILDs and regenerate `.SRCINFO`.
+**Releasing** (maintainers): run the `release` workflow by hand on `main` with
+`publish` off to rehearse the build. Then set the version in `Cargo.toml` and
+push the matching `v*` tag. `.github/workflows/release.yml` refuses a tag that
+does not match, runs fmt, clippy and the tests, builds the five targets,
+and attaches the archives, their `.sha256` files and
+`install.sh` to the release. Afterwards run `scripts/update-aur.sh <version>`
+to fill in both AUR packages, and build them with `makepkg` on Arch.
 
 ## Usage
 
@@ -105,8 +126,10 @@ sharetree setup volume|devdrive|status|mount|teardown|auto|git-hook ...
 modified or untracked files without `-f`, a locked one without `-f -f`, and
 the main worktree. It also refuses when your shell is inside the worktree.
 Then it renames the directory into `.git/sharetree-trash/`, drops git's
-registration, and deletes the files in the background (`--sync` waits).
-Branches are kept, as with git.
+registration, and deletes the files in the background. `--sync` waits, and then
+says whether anything exists at the path or in git's registration.
+Branches are kept, as with git. If `rm` is killed at any point, run the same
+command again to finish it.
 
 **`ls`** lists worktrees with their exclusive bytes. **`du`** shows apparent
 size next to exclusive bytes; see "Why `du` lies".
@@ -259,6 +282,8 @@ directory (`git rev-parse --absolute-git-dir`), so a failure leaves a trace.
 - **Only new worktrees.** Worktrees that already exist keep their files. Run
   `sharetree include <path>` and `sharetree reshare <path>` for those.
 
+Agents and orchestrators that call `git worktree add` themselves can get sharetree from the start: see the `git` script for one service's `PATH` in [integrations/git-shim](integrations/git-shim/README.md).
+
 Agents that run a setup script after their own `git worktree add` (Codex app, Cursor, Conductor, Paradev, Zed, Windsurf, Sculptor, vibe-kanban): see [integrations/setup-script](integrations/setup-script/README.md).
 
 ### `--warm`: ignored build caches
@@ -366,6 +391,14 @@ finished worktree and stops a running `post-checkout` hook. The plain
 `git worktree add` fallback stays git's own behaviour. On Windows, console
 Ctrl+C and Ctrl+Break get the same cleanup and exit with 130 and 149 (128 plus
 SIGINT and SIGBREAK). Closing the console window is not handled.
+
+**If `add` is killed** (SIGKILL, power loss), run the same command again. `add`
+keeps a locked record in `.git/sharetree-pending/` until the checkout is
+complete. The next `add` for that path finds the record, removes the unfinished
+worktree and the branch that `-b` had created, and starts over. It removes
+nothing when the leftover holds an edited, untracked or ignored file or a new
+commit; it names what it found and keeps the directory. `--overlay` has no such
+record.
 
 **Why the clones are re-read.** A reflinked file starts with an empty page
 cache, even when the donor is cached, so hashing it reads the data from disk
@@ -786,7 +819,6 @@ a final `git checkout` that sometimes takes 0.3 s for no work.
     opt-in hardlink backend;
   - growing a volume (`truncate` plus a filesystem resize, which needs
     root);
-  - macOS re-sharing;
   - the `recreate` policy class (e.g. run `uv sync`) and a free-space budget
     for `--warm`;
   - submodule worktrees, which git writes as empty directories, like

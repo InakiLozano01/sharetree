@@ -108,7 +108,7 @@ pub fn run() -> i32 {
             Ok(0)
         }
         "-V" | "--version" | "version" => {
-            println!("sharetree {}", env!("CARGO_PKG_VERSION"));
+            println!("sharetree {}", env!("SHARETREE_VERSION"));
             Ok(0)
         }
         other => {

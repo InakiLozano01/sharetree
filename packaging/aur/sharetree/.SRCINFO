@@ -1,6 +1,6 @@
 pkgbase = sharetree
 	pkgdesc = Copy-on-write git worktrees: reflink unchanged tracked files, verify every byte, let git write the rest
-	pkgver = 0.1.0
+	pkgver = 0.2.0
 	pkgrel = 1
 	url = https://github.com/InakiLozano01/sharetree
 	arch = x86_64
@@ -17,7 +17,7 @@ pkgbase = sharetree
 	provides = sharetree
 	conflicts = sharetree-bin
 	options = !lto
-	source = sharetree-0.1.0.tar.gz::https://github.com/InakiLozano01/sharetree/archive/refs/tags/v0.1.0.tar.gz
+	source = sharetree-0.2.0.tar.gz::https://github.com/InakiLozano01/sharetree/archive/refs/tags/v0.2.0.tar.gz
 	sha256sums = 0000000000000000000000000000000000000000000000000000000000000000
 
 pkgname = sharetree

@@ -12,6 +12,7 @@ mod git;
 mod hash;
 mod index;
 mod interrupt;
+mod pending;
 mod reshare;
 mod rm;
 mod setup;

@@ -583,6 +583,17 @@ fn new_branch_and_dwim_branch() {
 fn bundled_short_options_preserve_branch_arguments_and_quiet() {
     let sb = Sandbox::home();
     let main = sb.repo("main", &[]);
+    let stock = sb.p("stock");
+    sb.git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &stock.to_string_lossy(),
+        ],
+    );
 
     for (branch, options, no_cow) in [
         ("separate", &["-qb", "separate"][..], false),
@@ -604,7 +615,7 @@ fn bundled_short_options_preserve_branch_arguments_and_quiet() {
             sb.git(&dest, &["symbolic-ref", "HEAD"]).trim(),
             format!("refs/heads/{branch}")
         );
-        assert_equivalent(&sb, &main, &dest);
+        assert_equivalent(&sb, &stock, &dest);
     }
 }
 

@@ -73,8 +73,6 @@ mod imp {
     use std::collections::HashMap;
     #[cfg(target_os = "linux")]
     use std::fs::{File, OpenOptions};
-    #[cfg(target_os = "linux")]
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
     #[cfg(target_os = "linux")]
     use std::os::unix::fs::OpenOptionsExt;
@@ -171,36 +169,6 @@ mod imp {
     }
 
     #[cfg(target_os = "linux")]
-    #[repr(C)]
-    struct BtrfsFsInfo {
-        max_id: u64,
-        num_devices: u64,
-        fsid: [u8; 16],
-        rest: [u8; 992],
-    }
-
-    #[cfg(target_os = "linux")]
-    const BTRFS_IOC_FS_INFO: libc::Ioctl = libc::_IOR::<BtrfsFsInfo>(0x94, 31);
-    #[cfg(target_os = "linux")]
-    const _: () = {
-        assert!(std::mem::size_of::<BtrfsFsInfo>() == 1024);
-        assert!(std::mem::offset_of!(BtrfsFsInfo, fsid) == 16);
-    };
-
-    #[cfg(target_os = "linux")]
-    fn btrfs_fsid(file: &File) -> Option<[u8; 16]> {
-        let fd = file.as_raw_fd();
-        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatfs(fd, &mut stat) } != 0
-            || stat.f_type != libc::BTRFS_SUPER_MAGIC as _
-        {
-            return None;
-        }
-        let mut info: BtrfsFsInfo = unsafe { std::mem::zeroed() };
-        (unsafe { libc::ioctl(fd, BTRFS_IOC_FS_INFO, &mut info) } == 0).then_some(info.fsid)
-    }
-
-    #[cfg(target_os = "linux")]
     fn same_filesystem(
         first_dev: u64,
         second_dev: u64,
@@ -218,21 +186,12 @@ mod imp {
     #[cfg(target_os = "linux")]
     fn filesystem_matcher(root: &Path, root_dev: u64) -> impl Fn(&Path, u64) -> bool + '_ {
         let root_fsid = OnceCell::new();
-        let fsid_at = |path: &Path| {
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(path)
-                .ok()
-                .as_ref()
-                .and_then(btrfs_fsid)
-        };
         move |path, dev| {
             same_filesystem(
                 root_dev,
                 dev,
-                || *root_fsid.get_or_init(|| fsid_at(root)),
-                || fsid_at(path),
+                || *root_fsid.get_or_init(|| linux::btrfs_fsid_at(root)),
+                || linux::btrfs_fsid_at(path),
             )
         }
     }
@@ -611,8 +570,8 @@ mod imp {
                             || !same_filesystem(
                                 before.dev(),
                                 sm.dev(),
-                                || *dst_fsid.get_or_init(|| btrfs_fsid(&df)),
-                                || btrfs_fsid(&sf),
+                                || *dst_fsid.get_or_init(|| linux::btrfs_fsid(&df)),
+                                || linux::btrfs_fsid(&sf),
                             )
                         {
                             continue;
